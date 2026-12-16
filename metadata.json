@@ -1,0 +1,6 @@
+{
+  "name": "CampusPulse — Smart Attendance Monitoring System",
+  "description": "Geofenced college attendance management platform for labs, workshops, seminars, and academic events with real-time tracking, Excel reporting, and Gemini-assisted email automation.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

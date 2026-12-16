@@ -1,0 +1,14 @@
+node_modules/
+build/
+dist/
+coverage/
+.vercel/
+.aistudio/
+.agents/
+api/_server.mjs
+.DS_Store
+*.log
+*.pem
+*.key
+.env*
+!.env.example
