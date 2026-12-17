@@ -766,7 +766,21 @@ export function StudentImportPanel({
                             className="w-full px-2 py-1 text-xs border border-slate-300 rounded"
                           />
                         ) : (
-                          st.studentName
+                          <div>
+                            <div>{st.studentName}</div>
+                            {st.customResponses && Object.keys(st.customResponses).length > 0 && (
+                              <div className="text-[11px] font-normal text-slate-500 mt-0.5 space-x-2">
+                                {Object.entries(st.customResponses).map(([k, v]) => (
+                                  <span
+                                    key={k}
+                                    className="inline-block bg-slate-100 px-1.5 py-0.5 rounded"
+                                  >
+                                    {v}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
                         )}
                       </td>
                       <td className="py-2.5 px-4 text-slate-600">

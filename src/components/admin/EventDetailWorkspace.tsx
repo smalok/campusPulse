@@ -2,12 +2,15 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
+  Clock,
   Download,
   Edit3,
   Mail,
   MapPin,
+  Plus,
   RefreshCw,
   Search,
+  Star,
   Trash2,
 } from 'lucide-react';
 import { apiRequest, downloadEventExcelReport } from '../../lib/api.ts';
@@ -18,8 +21,10 @@ import type {
 } from '../../types/index.ts';
 import { buildAttendanceExcelFilename } from '../../utils/attendance.ts';
 import { GeofenceMapPicker } from '../maps/GeofenceMapPicker.tsx';
+import { CertificateManagerPanel } from './CertificateManagerPanel.tsx';
 import { EmailAutomationPanel } from './EmailAutomationPanel.tsx';
 import { EventWizardModal } from './EventWizardModal.tsx';
+import { RegistrationsPaymentsPanel } from './RegistrationsPaymentsPanel.tsx';
 import { StudentImportPanel } from './StudentImportPanel.tsx';
 
 interface EventDetailWorkspaceProps {
@@ -28,9 +33,26 @@ interface EventDetailWorkspaceProps {
   onEventDeleted: () => void;
 }
 
-type DetailTab = 'attendance' | 'students' | 'email' | 'responses' | 'location';
+type DetailTab =
+  | 'attendance'
+  | 'students'
+  | 'payments'
+  | 'email'
+  | 'responses'
+  | 'feedback'
+  | 'certificates'
+  | 'location';
 
-const VALID_DETAIL_TABS: DetailTab[] = ['attendance', 'students', 'email', 'responses', 'location'];
+const VALID_DETAIL_TABS: DetailTab[] = [
+  'attendance',
+  'students',
+  'payments',
+  'email',
+  'responses',
+  'feedback',
+  'certificates',
+  'location',
+];
 const PAGE_SIZE = 8;
 
 export function EventDetailWorkspace({
@@ -92,6 +114,13 @@ export function EventDetailWorkspace({
     Record<number, { status: AbsenteeResponseStatus; remarks: string }>
   >({});
   const [savingResponseId, setSavingResponseId] = useState<number | null>(null);
+
+  // Multi-day attendance round raising state
+  const [raiseRoundOpen, setRaiseRoundOpen] = useState(false);
+  const [roundLabel, setRoundLabel] = useState('');
+  const [roundDurationMins, setRoundDurationMins] = useState(30);
+  const [raisingRound, setRaisingRound] = useState(false);
+  const [closingSessionId, setClosingSessionId] = useState<number | null>(null);
 
   const fetchEventDetail = useCallback(
     async (silent = false) => {
@@ -296,10 +325,10 @@ export function EventDetailWorkspace({
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
               <span className="font-medium text-slate-800">{event.eventType}</span>
               <span aria-hidden="true">·</span>
-              <span className="font-mono tabular-nums">{event.eventDate}</span>
-              <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">
-                {event.startTime} – {event.endTime}
+                {event.eventStartAt && event.eventEndAt
+                  ? `${new Date(event.eventStartAt).toLocaleString()} → ${new Date(event.eventEndAt).toLocaleString()}`
+                  : `${event.eventDate} · ${event.startTime} – ${event.endTime}`}
               </span>
               <span aria-hidden="true">·</span>
               <span>{event.locationName}</span>
@@ -404,8 +433,16 @@ export function EventDetailWorkspace({
             [
               { id: 'attendance', label: 'Live Attendance' },
               { id: 'students', label: `Eligible Students (${data.eligibleStudents.length})` },
+              {
+                id: 'payments',
+                label: event.paymentRequired
+                  ? `Payments (${data.registrations.filter((r) => r.paymentStatus === 'PENDING_VERIFICATION').length})`
+                  : `Registrations (${data.registrations.length})`,
+              },
               { id: 'email', label: 'Email Automation' },
               { id: 'responses', label: `Absentee Responses (${data.absenteeResponses.length})` },
+              { id: 'feedback', label: `Feedback (${data.feedbackEntries.length})` },
+              { id: 'certificates', label: `Certificates (${data.certificates.length})` },
               { id: 'location', label: 'Geofence & Audit' },
             ] as const
           ).map((t) => (
@@ -445,9 +482,171 @@ export function EventDetailWorkspace({
         </div>
       </div>
 
-      {/* TAB 1: LIVE ATTENDANCE (Present & Absent Separate Tables) */}
+      {/* TAB 1: LIVE ATTENDANCE (Multi-Round Sessions + Present & Absent Tables) */}
       {activeTab === 'attendance' && (
         <div className="space-y-6">
+          {/* Multi-Session Attendance Rounds & Raise Attendance Action */}
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+                  <Clock className="w-4 h-4 text-blue-700" aria-hidden="true" />
+                  <span>Attendance Check-In Rounds ({data.sessions.length})</span>
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Raise additional live attendance rounds during ongoing multi-day hackathons or
+                  workshops.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setRoundLabel(`Day ${Math.max(1, data.sessions.length + 1)} Round`);
+                  setRaiseRoundOpen((v) => !v);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg"
+              >
+                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Raise Attendance Round</span>
+              </button>
+            </div>
+
+            {raiseRoundOpen && (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setRaisingRound(true);
+                  setError(null);
+                  try {
+                    await apiRequest(`/api/admin/events/${event.id}/attendance-sessions`, {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        label: roundLabel.trim() || `Round ${data.sessions.length + 1}`,
+                        durationMinutes: roundDurationMins,
+                      }),
+                    });
+                    setRaiseRoundOpen(false);
+                    setRoundLabel('');
+                    await fetchEventDetail(true);
+                  } catch (err) {
+                    setError(
+                      err instanceof Error ? err.message : 'Unable to open new attendance round.',
+                    );
+                  } finally {
+                    setRaisingRound(false);
+                  }
+                }}
+                className="bg-blue-50/60 border border-blue-200 rounded-lg p-4 flex flex-wrap items-end gap-3"
+              >
+                <div className="flex-1 min-w-[200px]">
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Round Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={roundLabel}
+                    onChange={(e) => setRoundLabel(e.target.value)}
+                    placeholder="e.g., Day 2 Morning Check-In"
+                    className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Open Duration
+                  </label>
+                  <select
+                    value={roundDurationMins}
+                    onChange={(e) => setRoundDurationMins(Number(e.target.value))}
+                    className="px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                  >
+                    <option value={15}>15 minutes</option>
+                    <option value={30}>30 minutes</option>
+                    <option value={60}>1 hour</option>
+                    <option value={120}>2 hours</option>
+                    <option value={240}>4 hours</option>
+                  </select>
+                </div>
+                <button
+                  type="submit"
+                  disabled={raisingRound}
+                  className="px-4 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md disabled:opacity-50"
+                >
+                  {raisingRound ? 'Opening...' : 'Start Round Now'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRaiseRoundOpen(false)}
+                  className="px-3 py-1.5 text-xs text-slate-600 hover:underline"
+                >
+                  Cancel
+                </button>
+              </form>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+              {data.sessions.map((sess) => (
+                <div
+                  key={sess.id}
+                  className={`border rounded-lg p-3 space-y-1.5 ${
+                    sess.windowState === 'OPEN'
+                      ? 'border-emerald-300 bg-emerald-50/40'
+                      : 'border-slate-200 bg-slate-50/50'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-900">{sess.label}</span>
+                    <span
+                      className={`text-[11px] font-semibold ${
+                        sess.windowState === 'OPEN'
+                          ? 'text-emerald-700'
+                          : sess.windowState === 'UPCOMING'
+                            ? 'text-amber-700'
+                            : 'text-slate-600'
+                      }`}
+                    >
+                      {sess.windowState === 'OPEN'
+                        ? 'Open Now'
+                        : sess.windowState === 'UPCOMING'
+                          ? 'Upcoming'
+                          : 'Closed'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-500">
+                    {new Date(sess.opensAt).toLocaleString()} →{' '}
+                    {new Date(sess.closesAt).toLocaleString()}
+                  </div>
+                  <div className="flex items-center justify-between pt-1 text-[11px]">
+                    <span className="font-mono text-slate-700">
+                      Present: {sess.presentCount ?? 0}
+                    </span>
+                    {sess.windowState === 'OPEN' && (
+                      <button
+                        type="button"
+                        disabled={closingSessionId === sess.id}
+                        onClick={async () => {
+                          setClosingSessionId(sess.id);
+                          try {
+                            await apiRequest(
+                              `/api/admin/events/${event.id}/attendance-sessions/${sess.id}/close`,
+                              { method: 'PATCH' },
+                            );
+                            await fetchEventDetail(true);
+                          } finally {
+                            setClosingSessionId(null);
+                          }
+                        }}
+                        className="text-red-700 font-medium hover:underline disabled:opacity-50"
+                      >
+                        {closingSessionId === sess.id ? 'Closing...' : 'Close Round'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
           {/* Present Students Table */}
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -521,6 +720,11 @@ export function EventDetailWorkspace({
                         </td>
                         <td className="py-2.5 px-4 text-xs text-emerald-700 font-medium">
                           {st.locationVerified ? 'Verified Inside Radius' : st.verificationNote || 'Manual Override'}
+                          {data.sessions.length > 1 && st.attendedSessionCount != null && (
+                            <span className="block text-[11px] font-mono text-slate-500 mt-0.5">
+                              {st.attendedSessionCount} / {st.totalSessionCount ?? data.sessions.length} rounds
+                            </span>
+                          )}
                         </td>
                         <td className="py-2.5 px-4 text-right whitespace-nowrap">
                           <button
@@ -752,7 +956,16 @@ export function EventDetailWorkspace({
         />
       )}
 
-      {/* TAB 3: EMAIL AUTOMATION & GEMINI DRAFTING */}
+      {/* TAB 3: REGISTRATIONS & PAYMENT VERIFICATION */}
+      {activeTab === 'payments' && (
+        <RegistrationsPaymentsPanel
+          event={event}
+          registrations={data.registrations}
+          onUpdated={() => void fetchEventDetail(true)}
+        />
+      )}
+
+      {/* TAB 4: EMAIL AUTOMATION & GEMINI DRAFTING */}
       {activeTab === 'email' && (
         <EmailAutomationPanel
           event={event}
@@ -764,7 +977,7 @@ export function EventDetailWorkspace({
         />
       )}
 
-      {/* TAB 4: ABSENTEE RESPONSE MANAGEMENT */}
+      {/* TAB 5: ABSENTEE RESPONSE MANAGEMENT */}
       {activeTab === 'responses' && (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="px-5 py-4 border-b border-slate-200">
@@ -883,7 +1096,93 @@ export function EventDetailWorkspace({
         </div>
       )}
 
-      {/* TAB 5: GEOFENCE MAP & CHECK-IN ATTEMPT AUDIT */}
+      {/* TAB 6: POST-EVENT PARTICIPANT FEEDBACK */}
+      {activeTab === 'feedback' && (
+        <div className="space-y-4">
+          <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+                <Star className="w-4 h-4 text-amber-500" aria-hidden="true" />
+                <span>Participant Feedback ({data.feedbackSummary.count})</span>
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {event.feedbackEnabled
+                  ? 'Participants can submit feedback once the event closes. Responses also appear in Excel exports.'
+                  : 'Feedback collection is disabled for this event.'}
+              </p>
+            </div>
+            <div className="px-4 py-2 bg-slate-50 border border-slate-200 rounded-lg text-right">
+              <div className="text-[11px] text-slate-500">Average Rating</div>
+              <div className="text-xl font-bold font-mono text-slate-900">
+                {data.feedbackSummary.count > 0 ? `${data.feedbackSummary.averageRating} / 5` : '—'}
+              </div>
+            </div>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            {data.feedbackEntries.length === 0 ? (
+              <div className="p-8 text-center text-sm text-slate-500">
+                No feedback responses submitted yet.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-200">
+                {data.feedbackEntries.map((fb) => (
+                  <div key={fb.id} className="p-5 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="text-sm font-semibold text-slate-900">
+                          {fb.studentName}
+                        </span>{' '}
+                        <span className="text-xs text-slate-500">({fb.studentEmail})</span>
+                      </div>
+                      <div className="flex items-center gap-3 text-xs">
+                        <span className="font-mono font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-2.5 py-0.5 rounded-full">
+                          ★ {fb.overallRating} / 5
+                        </span>
+                        <span className="text-slate-500 font-mono">
+                          {new Date(fb.submittedAt).toLocaleString()}
+                        </span>
+                      </div>
+                    </div>
+                    {fb.comments && <p className="text-sm text-slate-700">{fb.comments}</p>}
+                    {Object.entries(fb.answers || {}).length > 0 && (
+                      <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs space-y-1">
+                        {Object.entries(fb.answers).map(([qid, ans]) => {
+                          const q = event.feedbackQuestions.find((x) => x.id === qid);
+                          return (
+                            <div key={qid}>
+                              <span className="font-medium text-slate-600">
+                                {q?.label || qid}:{' '}
+                              </span>
+                              <span className="text-slate-900">{ans}</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 7: CERTIFICATES (ATTENDED PARTICIPANTS ONLY) */}
+      {activeTab === 'certificates' && (
+        <CertificateManagerPanel
+          eventId={event.id}
+          eventTitle={event.title}
+          templateDataUrl={event.certificateTemplateDataUrl}
+          savedLayout={event.certificateNameLayout}
+          presentStudents={data.presentStudents}
+          totalEligibleCount={data.eligibleStudents.length}
+          certificates={data.certificates}
+          onUpdated={() => void fetchEventDetail(true)}
+        />
+      )}
+
+      {/* TAB 8: GEOFENCE MAP & CHECK-IN ATTEMPT AUDIT */}
       {activeTab === 'location' && (
         <div className="space-y-6">
           <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">

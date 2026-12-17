@@ -46,6 +46,59 @@ export interface MailSettingsPublic {
   updatedAt: string | null;
 }
 
+export type StudentSignupPolicy = 'open' | 'uploaded_only';
+export type CustomFieldType = 'text' | 'textarea' | 'number' | 'url' | 'select';
+export type PaymentVerificationStatus =
+  | 'NOT_REQUIRED'
+  | 'LINK_OPENED'
+  | 'PENDING_VERIFICATION'
+  | 'PAID'
+  | 'REJECTED';
+export type RegistrationApplicationStatus =
+  | 'PAYMENT_REQUIRED'
+  | 'PENDING_PAYMENT_VERIFICATION'
+  | 'REGISTERED'
+  | 'REJECTED';
+
+export interface CustomRegistrationField {
+  id: string;
+  label: string;
+  type: CustomFieldType;
+  required: boolean;
+  placeholder?: string;
+  options?: string[];
+}
+
+export interface FeedbackQuestionField {
+  id: string;
+  label: string;
+  type: 'rating' | 'text';
+  required: boolean;
+}
+
+export interface CertificateNameLayout {
+  xPct: number; // Left edge X percentage (0..100)
+  yPct: number; // Top edge Y percentage from top edge (0..100)
+  widthPct: number; // Box width percentage (5..100)
+  heightPct: number; // Box height percentage (3..50)
+  fontSize: number; // Reference px at 1000px certificate width
+  colorHex: string;
+  align: 'center' | 'left' | 'right';
+  detectedBy?: 'gemini' | 'manual';
+}
+
+export interface AttendanceSessionItem {
+  id: number;
+  eventId: number;
+  label: string;
+  opensAt: string;
+  closesAt: string;
+  isRaisedLive: boolean;
+  windowState: AttendanceWindowState;
+  presentCount?: number;
+  createdAt: string;
+}
+
 export interface EventSummaryItem {
   id: number;
   title: string;
@@ -54,6 +107,8 @@ export interface EventSummaryItem {
   eventDate: string;
   startTime: string;
   endTime: string;
+  eventStartAt: string | null;
+  eventEndAt: string | null;
   attendanceOpenAt: string;
   attendanceCloseAt: string;
   locationName: string;
@@ -61,12 +116,24 @@ export interface EventSummaryItem {
   longitude: number;
   radiusMeters: number;
   registrationMode: 'upload' | 'open' | 'both';
+  registrationOpenAt: string | null;
   registrationDeadline: string | null;
+  customQuestions: CustomRegistrationField[];
+  paymentRequired: boolean;
+  paymentAmount: string | null;
+  paymentLinkUrl: string | null;
+  paymentWebhookConfigured?: boolean;
+  feedbackEnabled: boolean;
+  feedbackQuestions: FeedbackQuestionField[];
+  hasCertificateTemplate: boolean;
+  certificateNameLayout?: CertificateNameLayout | null;
   reminderEnabled: boolean;
   reminderScheduleType: '1_day' | '1_hour' | 'custom' | null;
   reminderSendAt: string | null;
   reminderSentAt: string | null;
   windowState: AttendanceWindowState;
+  eventLifecycleState?: 'UPCOMING' | 'ONGOING' | 'COMPLETED';
+  sessionCount?: number;
   totalEligible: number;
   presentCount: number;
   absentCount: number;
@@ -74,6 +141,7 @@ export interface EventSummaryItem {
   attendancePercentage: number;
   responseCount: number;
   pendingResponseReviewCount: number;
+  pendingPaymentCount?: number;
 }
 
 export interface AdminDashboardData {
@@ -102,7 +170,58 @@ export interface EligibleStudentItem {
   year: string | null;
   section: string | null;
   source: string;
+  customResponses?: Record<string, string>;
+  paymentStatus?: string;
+  paymentReference?: string | null;
   registeredAt: string;
+}
+
+export interface EventRegistrationItem {
+  id: number;
+  eventId: number;
+  userId: number | null;
+  studentName: string;
+  email: string;
+  registerNumber: string | null;
+  department: string | null;
+  year: string | null;
+  section: string | null;
+  customResponses: Record<string, string>;
+  paymentStatus: PaymentVerificationStatus;
+  paymentTransactionId: string | null;
+  paymentNote: string | null;
+  paymentLinkOpenedAt: string | null;
+  paymentSubmittedAt: string | null;
+  verifiedAt: string | null;
+  adminRemarks: string | null;
+  status: RegistrationApplicationStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EventFeedbackItem {
+  id: number;
+  eventId: number;
+  eligibleStudentId: number;
+  studentEmail: string;
+  studentName: string;
+  overallRating: number;
+  comments: string;
+  answers: Record<string, string>;
+  submittedAt: string;
+}
+
+export interface EventCertificateItem {
+  id: number;
+  eventId: number;
+  eligibleStudentId: number;
+  recipientName: string;
+  recipientEmail: string;
+  certificateNumber: string;
+  issuedAt: string;
+  emailedAt: string | null;
+  deliveryMode: string;
+  emailError: string | null;
 }
 
 export interface PresentStudentRow {
@@ -175,7 +294,7 @@ export interface EmailLogItem {
   eligibleStudentId: number | null;
   recipientName: string;
   recipientEmail: string;
-  emailType: 'REMINDER' | 'ABSENTEE_NOTIFICATION';
+  emailType: 'REMINDER' | 'ABSENTEE_NOTIFICATION' | 'CERTIFICATE';
   subject: string;
   body: string;
   status: 'QUEUED' | 'SENT' | 'FAILED';
@@ -211,8 +330,13 @@ export interface AttendanceModificationItem {
 }
 
 export interface EventDetailData {
-  event: EventSummaryItem;
+  event: EventSummaryItem & {
+    certificateTemplateDataUrl?: string | null;
+    certificateTemplateMime?: string | null;
+    certificateNameLayout?: CertificateNameLayout | null;
+  };
   windowState: AttendanceWindowState;
+  eventLifecycleState: 'UPCOMING' | 'ONGOING' | 'COMPLETED';
   stats: {
     totalEligible: number;
     presentCount: number;
@@ -220,13 +344,33 @@ export interface EventDetailData {
     pendingCount: number;
     attendancePercentage: number;
   };
-  presentStudents: PresentStudentRow[];
+  sessions: AttendanceSessionItem[];
+  presentStudents: Array<
+    PresentStudentRow & {
+      attendedSessionCount?: number;
+      totalSessionCount?: number;
+      sessionIds?: number[];
+    }
+  >;
   absentStudents: AbsentStudentRow[];
   eligibleStudents: EligibleStudentItem[];
+  registrations: EventRegistrationItem[];
+  feedbackEntries: EventFeedbackItem[];
+  feedbackSummary: {
+    count: number;
+    averageRating: number;
+  };
+  certificates: EventCertificateItem[];
   recentAttempts: AttendanceAttemptItem[];
   attendanceModifications: AttendanceModificationItem[];
   emailLogs: EmailLogItem[];
   absenteeResponses: AbsenteeResponseItem[];
+}
+
+export interface StudentAttendanceSessionStatus extends AttendanceSessionItem {
+  attended: boolean;
+  markedAt: string | null;
+  distanceMeters: number | null;
 }
 
 export interface StudentEligibleEvent {
@@ -237,6 +381,8 @@ export interface StudentEligibleEvent {
   eventDate: string;
   startTime: string;
   endTime: string;
+  eventStartAt: string | null;
+  eventEndAt: string | null;
   attendanceOpenAt: string;
   attendanceCloseAt: string;
   locationName: string;
@@ -244,9 +390,16 @@ export interface StudentEligibleEvent {
   longitude: number;
   radiusMeters: number;
   windowState: AttendanceWindowState;
+  eventLifecycleState: 'UPCOMING' | 'ONGOING' | 'COMPLETED';
   eligibleStudentId: number;
   enrollmentSource: string;
+  customResponses?: Record<string, string>;
+  paymentStatus?: string;
+  paymentReference?: string | null;
   attendanceStatus: EffectiveAttendanceStatus;
+  sessions: StudentAttendanceSessionStatus[];
+  attendedSessionsCount: number;
+  totalSessionsCount: number;
   attendanceRecord: {
     id: number;
     markedAt: string;
@@ -257,6 +410,11 @@ export interface StudentEligibleEvent {
     verificationNote: string | null;
   } | null;
   absenteeResponse: AbsenteeResponseItem | null;
+  feedbackEnabled: boolean;
+  feedbackQuestions: FeedbackQuestionField[];
+  submittedFeedback: EventFeedbackItem | null;
+  certificateIssued: EventCertificateItem | null;
+  hasCertificateTemplate: boolean;
 }
 
 export interface StudentDiscoverableEvent {
@@ -267,14 +425,23 @@ export interface StudentDiscoverableEvent {
   eventDate: string;
   startTime: string;
   endTime: string;
+  eventStartAt: string | null;
+  eventEndAt: string | null;
   attendanceOpenAt: string;
   attendanceCloseAt: string;
   locationName: string;
   radiusMeters: number;
   registrationMode: 'open' | 'both';
+  registrationOpenAt: string | null;
   registrationDeadline: string | null;
+  customQuestions: CustomRegistrationField[];
+  paymentRequired: boolean;
+  paymentAmount: string | null;
+  paymentLinkUrl: string | null;
+  myRegistration: EventRegistrationItem | null;
   windowState: AttendanceWindowState;
   registrationOpen: boolean;
+  registrationNotOpenYet: boolean;
   deadlinePassed: boolean;
 }
 

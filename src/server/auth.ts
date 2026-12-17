@@ -2,7 +2,14 @@ import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { and, eq, isNull } from 'drizzle-orm';
 import { db } from '../db/index.ts';
-import { absenteeResponses, eventEligibleStudents, users } from '../db/schema.ts';
+import {
+  absenteeResponses,
+  eventCertificates,
+  eventEligibleStudents,
+  eventFeedback,
+  eventRegistrations,
+  users,
+} from '../db/schema.ts';
 import { verifyFirebaseIdToken } from '../lib/firebase-admin.ts';
 
 const envSessionSecret = process.env['SESSION_SECRET']?.trim();
@@ -168,7 +175,10 @@ export function verifySessionToken(token: string): SessionPayload | null {
   }
 }
 
-async function linkPendingRecordsToUser(userId: number, normalizedEmail: string): Promise<void> {
+export async function linkPendingRecordsToUser(
+  userId: number,
+  normalizedEmail: string,
+): Promise<void> {
   await db
     .update(eventEligibleStudents)
     .set({ userId })
@@ -178,6 +188,21 @@ async function linkPendingRecordsToUser(userId: number, normalizedEmail: string)
     .update(absenteeResponses)
     .set({ userId })
     .where(and(eq(absenteeResponses.studentEmail, normalizedEmail), isNull(absenteeResponses.userId)));
+
+  await db
+    .update(eventRegistrations)
+    .set({ userId })
+    .where(and(eq(eventRegistrations.email, normalizedEmail), isNull(eventRegistrations.userId)));
+
+  await db
+    .update(eventFeedback)
+    .set({ userId })
+    .where(and(eq(eventFeedback.studentEmail, normalizedEmail), isNull(eventFeedback.userId)));
+
+  await db
+    .update(eventCertificates)
+    .set({ userId })
+    .where(and(eq(eventCertificates.recipientEmail, normalizedEmail), isNull(eventCertificates.userId)));
 }
 
 async function hasAnyActiveMainAdmin(): Promise<boolean> {

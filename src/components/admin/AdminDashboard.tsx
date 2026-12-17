@@ -578,13 +578,29 @@ export function AdminDashboard({
                               </button>
                               <div className="text-xs text-slate-500 mt-0.5">
                                 {ev.eventType} · {ev.locationName} · {ev.radiusMeters}m
+                                {(ev.pendingPaymentCount ?? 0) > 0 && (
+                                  <span className="ml-2 font-semibold text-amber-700">
+                                    · {ev.pendingPaymentCount} payment pending
+                                  </span>
+                                )}
                               </div>
                             </td>
                             <td className="py-3 px-4 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
-                              <div>{ev.eventDate}</div>
-                              <div className="text-slate-500">
-                                {ev.startTime} – {ev.endTime}
-                              </div>
+                              {ev.eventStartAt && ev.eventEndAt ? (
+                                <>
+                                  <div>{new Date(ev.eventStartAt).toLocaleDateString()}</div>
+                                  <div className="text-slate-500">
+                                    → {new Date(ev.eventEndAt).toLocaleDateString()}
+                                  </div>
+                                </>
+                              ) : (
+                                <>
+                                  <div>{ev.eventDate}</div>
+                                  <div className="text-slate-500">
+                                    {ev.startTime} – {ev.endTime}
+                                  </div>
+                                </>
+                              )}
                             </td>
                             <td className="py-3 px-4 text-xs font-semibold whitespace-nowrap">
                               <span

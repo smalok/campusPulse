@@ -3,7 +3,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { ArrowRight, CheckCircle2, Lock, Mail, MapPin, ShieldCheck, UserPlus } from 'lucide-react';
 import { apiRequest, setMemorySessionToken } from '../lib/api.ts';
 import { signInWithGoogle, signOutFirebase } from '../lib/firebase.ts';
-import type { AuthUser } from '../types/index.ts';
+import type { AuthUser, StudentSignupPolicy } from '../types/index.ts';
 
 interface AuthScreenProps {
   onAuthenticated: (user: AuthUser) => void;
@@ -41,6 +41,27 @@ export function AuthScreen({
   const [regDepartment, setRegDepartment] = useState('Computer Science');
   const [regYear, setRegYear] = useState('3rd Year');
   const [regSection, setRegSection] = useState('A');
+  const [signupPolicy, setSignupPolicy] = useState<StudentSignupPolicy>('open');
+
+  useEffect(() => {
+    let active = true;
+    apiRequest<{ studentSignupPolicy?: StudentSignupPolicy }>(
+      '/api/auth/bootstrap-status',
+      {},
+      false,
+    )
+      .then((res) => {
+        if (active && res.studentSignupPolicy) {
+          setSignupPolicy(res.studentSignupPolicy);
+        }
+      })
+      .catch(() => {
+        // Keep safe default
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     setTab(initialTab);
@@ -365,6 +386,17 @@ export function AuthScreen({
 
             {tab === 'register' && (
               <form onSubmit={handleRegisterSubmit} className="space-y-3.5">
+                <div
+                  className={`text-xs rounded-lg px-3 py-2 border ${
+                    signupPolicy === 'uploaded_only'
+                      ? 'bg-amber-50 border-amber-200 text-amber-900'
+                      : 'bg-slate-50 border-slate-200 text-slate-600'
+                  }`}
+                >
+                  {signupPolicy === 'uploaded_only'
+                    ? 'Restricted enrollment active: register using the exact college email uploaded by your administrator to activate your account and set your password.'
+                    : 'Open registration: create a student account, or use the exact college email uploaded by your administrator for an event to activate your roster access and set your password.'}
+                </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label htmlFor="reg-name" className="block text-xs font-medium text-slate-700 mb-1">

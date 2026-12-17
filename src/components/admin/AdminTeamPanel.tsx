@@ -13,7 +13,7 @@ import {
   UserX,
 } from 'lucide-react';
 import { apiRequest } from '../../lib/api.ts';
-import type { AdminAccountItem, AuthUser } from '../../types/index.ts';
+import type { AdminAccountItem, AuthUser, StudentSignupPolicy } from '../../types/index.ts';
 
 interface AdminTeamPanelProps {
   currentUserId: number;
@@ -51,6 +51,8 @@ export function AdminTeamPanel({ currentUserId, onCurrentUserUpdated }: AdminTea
   const [resetPassword, setResetPassword] = useState('');
   const [promoteTarget, setPromoteTarget] = useState<AdminAccountItem | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
+  const [signupPolicy, setSignupPolicy] = useState<StudentSignupPolicy>('open');
+  const [savingPolicy, setSavingPolicy] = useState(false);
 
   const activeMainAdminCount = admins.filter((a) => a.isMainAdmin && a.isActive).length;
 
@@ -58,14 +60,45 @@ export function AdminTeamPanel({ currentUserId, onCurrentUserUpdated }: AdminTea
     setLoading(true);
     setError(null);
     try {
-      const res = await apiRequest<{ admins: AdminAccountItem[] }>('/api/admin/admins');
-      setAdmins(res.admins);
+      const [adminsRes, policyRes] = await Promise.all([
+        apiRequest<{ admins: AdminAccountItem[] }>('/api/admin/admins'),
+        apiRequest<{ studentSignupPolicy: StudentSignupPolicy }>(
+          '/api/admin/settings/registration-policy',
+        ).catch(() => ({ studentSignupPolicy: 'open' as StudentSignupPolicy })),
+      ]);
+      setAdmins(adminsRes.admins);
+      setSignupPolicy(policyRes.studentSignupPolicy);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load administrators.');
     } finally {
       setLoading(false);
     }
   }, []);
+
+  const handleUpdateSignupPolicy = async (nextPolicy: StudentSignupPolicy) => {
+    setSavingPolicy(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await apiRequest<{ studentSignupPolicy: StudentSignupPolicy }>(
+        '/api/admin/settings/registration-policy',
+        {
+          method: 'PUT',
+          body: JSON.stringify({ studentSignupPolicy: nextPolicy }),
+        },
+      );
+      setSignupPolicy(res.studentSignupPolicy);
+      setFeedback(
+        res.studentSignupPolicy === 'open'
+          ? 'Student registration policy set to Open for All Students.'
+          : 'Student registration policy restricted to Pre-Uploaded / Invited Students Only.',
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update registration policy.');
+    } finally {
+      setSavingPolicy(false);
+    }
+  };
 
   useEffect(() => {
     void loadAdmins();
@@ -310,6 +343,57 @@ export function AdminTeamPanel({ currentUserId, onCurrentUserUpdated }: AdminTea
           </div>
         </div>
       )}
+
+      {/* Student Sign-Up Access Policy (Main Admin) */}
+      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+        <div>
+          <h2 className="text-base font-semibold text-slate-900">
+            Student Sign-Up Access Policy
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Choose whether anyone can register for a student account (open by default) or only emails
+            pre-added to an event roster via Excel/manual upload can complete password registration.
+          </p>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <button
+            type="button"
+            disabled={savingPolicy}
+            onClick={() => void handleUpdateSignupPolicy('open')}
+            className={`text-left p-3.5 rounded-lg border transition-colors ${
+              signupPolicy === 'open'
+                ? 'border-blue-600 bg-blue-50/70'
+                : 'border-slate-200 bg-white hover:bg-slate-50'
+            }`}
+          >
+            <div className="text-xs font-semibold text-slate-900">
+              Open for All Students (Default)
+            </div>
+            <p className="text-xs text-slate-600 mt-1">
+              Anyone can self-register for Open Events, and pre-uploaded students can claim their
+              account with their password.
+            </p>
+          </button>
+          <button
+            type="button"
+            disabled={savingPolicy}
+            onClick={() => void handleUpdateSignupPolicy('uploaded_only')}
+            className={`text-left p-3.5 rounded-lg border transition-colors ${
+              signupPolicy === 'uploaded_only'
+                ? 'border-blue-600 bg-blue-50/70'
+                : 'border-slate-200 bg-white hover:bg-slate-50'
+            }`}
+          >
+            <div className="text-xs font-semibold text-slate-900">
+              Pre-Uploaded Roster Emails Only
+            </div>
+            <p className="text-xs text-slate-600 mt-1">
+              Blocks unknown email sign-ups on Student Sign Up unless added by an Admin on an event
+              sheet.
+            </p>
+          </button>
+        </div>
+      </div>
 
       {/* Create Sub-Admin Form */}
       <form

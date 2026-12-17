@@ -31,14 +31,23 @@ export const users = pgTable('users', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
+export const appSettings = pgTable('app_settings', {
+  id: serial('id').primaryKey(),
+  studentSignupPolicy: text('student_signup_policy').notNull().default('open'), // 'open' | 'uploaded_only'
+  updatedByUserId: integer('updated_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
 export const events = pgTable('events', {
   id: serial('id').primaryKey(),
   title: text('title').notNull(),
   description: text('description').notNull(),
-  eventType: text('event_type').notNull(), // 'Lab' | 'Workshop' | 'Seminar' | 'Technical Event' | 'Other'
-  eventDate: text('event_date').notNull(), // YYYY-MM-DD
+  eventType: text('event_type').notNull(), // 'Lab' | 'Workshop' | 'Seminar' | 'Hackathon' | 'Technical Event' | 'Other'
+  eventDate: text('event_date').notNull(), // YYYY-MM-DD (opening date)
   startTime: text('start_time').notNull(), // HH:mm
   endTime: text('end_time').notNull(), // HH:mm
+  eventStartAt: timestamp('event_start_at', { withTimezone: true }),
+  eventEndAt: timestamp('event_end_at', { withTimezone: true }),
   attendanceOpenAt: timestamp('attendance_open_at', { withTimezone: true }).notNull(),
   attendanceCloseAt: timestamp('attendance_close_at', { withTimezone: true }).notNull(),
   locationName: text('location_name').notNull(),
@@ -46,7 +55,18 @@ export const events = pgTable('events', {
   longitude: doublePrecision('longitude').notNull(),
   radiusMeters: integer('radius_meters').notNull().default(50),
   registrationMode: text('registration_mode').notNull().default('upload'), // 'upload' | 'open' | 'both'
+  registrationOpenAt: timestamp('registration_open_at', { withTimezone: true }),
   registrationDeadline: timestamp('registration_deadline', { withTimezone: true }),
+  customQuestionsJson: text('custom_questions_json').notNull().default('[]'),
+  paymentRequired: boolean('payment_required').notNull().default(false),
+  paymentAmount: text('payment_amount'),
+  paymentLinkUrl: text('payment_link_url'),
+  paymentWebhookSecret: text('payment_webhook_secret'),
+  feedbackEnabled: boolean('feedback_enabled').notNull().default(true),
+  feedbackQuestionsJson: text('feedback_questions_json').notNull().default('[]'),
+  certificateTemplateDataUrl: text('certificate_template_data_url'),
+  certificateTemplateMime: text('certificate_template_mime'),
+  certificateNameLayoutJson: text('certificate_name_layout_json'),
   reminderEnabled: boolean('reminder_enabled').notNull().default(false),
   reminderScheduleType: text('reminder_schedule_type').default('1_hour'), // '1_day' | '1_hour' | 'custom'
   reminderSendAt: timestamp('reminder_send_at', { withTimezone: true }),
@@ -55,6 +75,23 @@ export const events = pgTable('events', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
+
+export const attendanceSessions = pgTable(
+  'attendance_sessions',
+  {
+    id: serial('id').primaryKey(),
+    eventId: integer('event_id')
+      .references(() => events.id, { onDelete: 'cascade' })
+      .notNull(),
+    label: text('label').notNull().default('Session 1'),
+    opensAt: timestamp('opens_at', { withTimezone: true }).notNull(),
+    closesAt: timestamp('closes_at', { withTimezone: true }).notNull(),
+    isRaisedLive: boolean('is_raised_live').notNull().default(false),
+    createdByUserId: integer('created_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('attendance_sessions_event_idx').on(table.eventId)],
+);
 
 export const eventEligibleStudents = pgTable(
   'event_eligible_students',
@@ -71,9 +108,42 @@ export const eventEligibleStudents = pgTable(
     year: text('year'),
     section: text('section'),
     source: text('source').notNull().default('manual'), // 'import' | 'manual' | 'self_registration'
+    customResponsesJson: text('custom_responses_json').notNull().default('{}'),
+    paymentStatus: text('payment_status').notNull().default('NOT_REQUIRED'), // 'NOT_REQUIRED' | 'PAID' | 'WAIVED'
+    paymentReference: text('payment_reference'),
     registeredAt: timestamp('registered_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [uniqueIndex('event_eligible_students_event_email_idx').on(table.eventId, table.email)],
+);
+
+export const eventRegistrations = pgTable(
+  'event_registrations',
+  {
+    id: serial('id').primaryKey(),
+    eventId: integer('event_id')
+      .references(() => events.id, { onDelete: 'cascade' })
+      .notNull(),
+    userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
+    studentName: text('student_name').notNull(),
+    email: text('email').notNull(),
+    registerNumber: text('register_number'),
+    department: text('department'),
+    year: text('year'),
+    section: text('section'),
+    customResponsesJson: text('custom_responses_json').notNull().default('{}'),
+    paymentStatus: text('payment_status').notNull().default('NOT_REQUIRED'), // 'NOT_REQUIRED' | 'LINK_OPENED' | 'PENDING_VERIFICATION' | 'PAID' | 'REJECTED'
+    paymentTransactionId: text('payment_transaction_id'),
+    paymentNote: text('payment_note'),
+    paymentLinkOpenedAt: timestamp('payment_link_opened_at', { withTimezone: true }),
+    paymentSubmittedAt: timestamp('payment_submitted_at', { withTimezone: true }),
+    verifiedByUserId: integer('verified_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+    verifiedAt: timestamp('verified_at', { withTimezone: true }),
+    adminRemarks: text('admin_remarks'),
+    status: text('status').notNull().default('REGISTERED'), // 'PAYMENT_REQUIRED' | 'PENDING_PAYMENT_VERIFICATION' | 'REGISTERED' | 'REJECTED'
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [uniqueIndex('event_registrations_event_email_idx').on(table.eventId, table.email)],
 );
 
 export const attendanceRecords = pgTable(
@@ -83,6 +153,9 @@ export const attendanceRecords = pgTable(
     eventId: integer('event_id')
       .references(() => events.id, { onDelete: 'cascade' })
       .notNull(),
+    sessionId: integer('session_id').references(() => attendanceSessions.id, {
+      onDelete: 'cascade',
+    }),
     eligibleStudentId: integer('eligible_student_id')
       .references(() => eventEligibleStudents.id, { onDelete: 'cascade' })
       .notNull(),
@@ -100,7 +173,11 @@ export const attendanceRecords = pgTable(
     userAgent: text('user_agent'),
   },
   (table) => [
-    uniqueIndex('attendance_records_event_student_idx').on(table.eventId, table.eligibleStudentId),
+    uniqueIndex('attendance_records_session_student_idx').on(
+      table.eventId,
+      table.sessionId,
+      table.eligibleStudentId,
+    ),
   ],
 );
 
@@ -230,15 +307,67 @@ export const mailSettings = pgTable('mail_settings', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
+export const eventFeedback = pgTable(
+  'event_feedback',
+  {
+    id: serial('id').primaryKey(),
+    eventId: integer('event_id')
+      .references(() => events.id, { onDelete: 'cascade' })
+      .notNull(),
+    eligibleStudentId: integer('eligible_student_id')
+      .references(() => eventEligibleStudents.id, { onDelete: 'cascade' })
+      .notNull(),
+    userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
+    studentEmail: text('student_email').notNull(),
+    studentName: text('student_name').notNull(),
+    overallRating: integer('overall_rating').notNull(),
+    comments: text('comments').notNull().default(''),
+    answersJson: text('answers_json').notNull().default('{}'),
+    submittedAt: timestamp('submitted_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('event_feedback_event_student_idx').on(table.eventId, table.eligibleStudentId),
+  ],
+);
+
+export const eventCertificates = pgTable(
+  'event_certificates',
+  {
+    id: serial('id').primaryKey(),
+    eventId: integer('event_id')
+      .references(() => events.id, { onDelete: 'cascade' })
+      .notNull(),
+    eligibleStudentId: integer('eligible_student_id')
+      .references(() => eventEligibleStudents.id, { onDelete: 'cascade' })
+      .notNull(),
+    userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
+    recipientName: text('recipient_name').notNull(),
+    recipientEmail: text('recipient_email').notNull(),
+    certificateNumber: text('certificate_number').notNull().unique(),
+    issuedByUserId: integer('issued_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+    issuedAt: timestamp('issued_at', { withTimezone: true }).notNull().defaultNow(),
+    emailedAt: timestamp('emailed_at', { withTimezone: true }),
+    deliveryMode: text('delivery_mode').notNull().default('PORTAL_ONLY'), // 'SMTP' | 'INTERNAL_OUTBOX' | 'PORTAL_ONLY'
+    emailError: text('email_error'),
+  },
+  (table) => [
+    uniqueIndex('event_certificates_event_student_idx').on(table.eventId, table.eligibleStudentId),
+  ],
+);
+
 export const eventsRelations = relations(events, ({ one, many }) => ({
   creator: one(users, {
     fields: [events.createdByUserId],
     references: [users.id],
   }),
+  attendanceSessions: many(attendanceSessions),
   eligibleStudents: many(eventEligibleStudents),
+  registrations: many(eventRegistrations),
   attendanceRecords: many(attendanceRecords),
   emailLogs: many(emailLogs),
   absenteeResponses: many(absenteeResponses),
+  feedbackEntries: many(eventFeedback),
+  certificates: many(eventCertificates),
 }));
 
 export const eventEligibleStudentsRelations = relations(eventEligibleStudents, ({ one, many }) => ({
@@ -254,13 +383,47 @@ export const eventEligibleStudentsRelations = relations(eventEligibleStudents, (
   absenteeResponses: many(absenteeResponses),
 }));
 
+export const attendanceSessionsRelations = relations(attendanceSessions, ({ one, many }) => ({
+  event: one(events, {
+    fields: [attendanceSessions.eventId],
+    references: [events.id],
+  }),
+  records: many(attendanceRecords),
+}));
+
 export const attendanceRecordsRelations = relations(attendanceRecords, ({ one }) => ({
   event: one(events, {
     fields: [attendanceRecords.eventId],
     references: [events.id],
   }),
+  session: one(attendanceSessions, {
+    fields: [attendanceRecords.sessionId],
+    references: [attendanceSessions.id],
+  }),
   eligibleStudent: one(eventEligibleStudents, {
     fields: [attendanceRecords.eligibleStudentId],
+    references: [eventEligibleStudents.id],
+  }),
+}));
+
+export const eventFeedbackRelations = relations(eventFeedback, ({ one }) => ({
+  event: one(events, {
+    fields: [eventFeedback.eventId],
+    references: [events.id],
+  }),
+  eligibleStudent: one(eventEligibleStudents, {
+    fields: [eventFeedback.eligibleStudentId],
+    references: [eventEligibleStudents.id],
+  }),
+}));
+
+export const eventCertificatesRelations = relations(eventCertificates, ({ one }) => ({
+  event: one(events, {
+    fields: [eventCertificates.eventId],
+    references: [events.id],
+  }),
+  eligibleStudent: one(eventEligibleStudents, {
+    fields: [eventCertificates.eligibleStudentId],
     references: [eventEligibleStudents.id],
   }),
 }));

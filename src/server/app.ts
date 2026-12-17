@@ -66,7 +66,7 @@ export function createExpressApp(): express.Express {
       next();
       return;
     }
-    if (req.path === '/webhooks/inbound-email') {
+    if (req.path === '/webhooks/inbound-email' || req.path.startsWith('/webhooks/payment/')) {
       next();
       return;
     }

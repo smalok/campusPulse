@@ -1,3 +1,6 @@
+import type { CertificateNameLayout } from '../types/index.ts';
+import { normalizeCertificateLayout } from '../utils/attendance.ts';
+
 export interface EmailDraftRequest {
   purpose: 'REMINDER' | 'ABSENTEE_NOTIFICATION';
   eventName: string;
@@ -33,6 +36,46 @@ async function createGeminiSdkContext() {
 
   const ai = useVertex ? new GoogleGenAI({ vertexai: true, apiKey }) : new GoogleGenAI({ apiKey });
   return { ai, Type };
+}
+
+const GEMINI_CANDIDATE_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.5-flash',
+  'gemini-4-hydrogen',
+  'gemini-2.5-flash',
+];
+
+function isRetryableGeminiError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes('503') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('high demand') ||
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('404') ||
+    msg.includes('NOT_FOUND') ||
+    msg.includes('not found')
+  );
+}
+
+function throwFriendlyGeminiError(lastError: unknown, fallbackMessage: string): never {
+  const rawMsg = lastError instanceof Error ? lastError.message : 'Unable to reach Gemini API.';
+  if (
+    rawMsg.includes('API_KEY') ||
+    rawMsg.includes('API key') ||
+    rawMsg.includes('INVALID_ARGUMENT') ||
+    rawMsg.includes('401') ||
+    rawMsg.includes('403')
+  ) {
+    throw new Error(
+      'GEMINI_API_KEY in .env was rejected by Google AI. Ensure Generative Language / Vertex AI API is enabled for the key, or use an active Google AI Studio key from https://aistudio.google.com/apikey.',
+    );
+  }
+  if (rawMsg.includes('503') || rawMsg.includes('UNAVAILABLE') || rawMsg.includes('high demand')) {
+    throw new Error('Gemini service is temporarily busy. Please retry in a few seconds.');
+  }
+  throw new Error(fallbackMessage);
 }
 
 export async function generateEmailDraftWithGemini(
@@ -80,15 +123,9 @@ export async function generateEmailDraftWithGemini(
     .filter(Boolean)
     .join('\n');
 
-  const candidateModels = [
-    'gemini-3.5-flash-lite',
-    'gemini-3.5-flash',
-    'gemini-4-hydrogen',
-    'gemini-2.5-flash',
-  ];
   let lastError: unknown = null;
 
-  for (const model of candidateModels) {
+  for (const model of GEMINI_CANDIDATE_MODELS) {
     try {
       const response = await ai.models.generateContent({
         model,
@@ -137,36 +174,85 @@ export async function generateEmailDraftWithGemini(
       };
     } catch (err) {
       lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const shouldFallback =
-        msg.includes('503') ||
-        msg.includes('UNAVAILABLE') ||
-        msg.includes('high demand') ||
-        msg.includes('429') ||
-        msg.includes('RESOURCE_EXHAUSTED') ||
-        msg.includes('404') ||
-        msg.includes('NOT_FOUND') ||
-        msg.includes('not found');
-      if (!shouldFallback) {
+      if (!isRetryableGeminiError(err)) {
         break;
       }
     }
   }
 
-  const rawMsg = lastError instanceof Error ? lastError.message : 'Unable to reach Gemini API.';
-  if (
-    rawMsg.includes('API_KEY') ||
-    rawMsg.includes('API key') ||
-    rawMsg.includes('INVALID_ARGUMENT') ||
-    rawMsg.includes('401') ||
-    rawMsg.includes('403')
-  ) {
-    throw new Error(
-      'GEMINI_API_KEY in .env was rejected by Google AI. Ensure Generative Language / Vertex AI API is enabled for the key, or use an active Google AI Studio key from https://aistudio.google.com/apikey.',
-    );
+  throwFriendlyGeminiError(
+    lastError,
+    'Unable to generate email draft via Gemini right now. Please try again.',
+  );
+}
+
+export async function detectCertificateNameSlotWithGemini(input: {
+  base64Data: string;
+  mimeType: 'image/png' | 'image/jpeg';
+}): Promise<{ layout: CertificateNameLayout; modelUsed: string }> {
+  const { ai, Type } = await createGeminiSdkContext();
+  let lastError: unknown = null;
+
+  const instruction =
+    'Analyze this certificate template image and locate the blank line or blank space meant for printing the participant full name (usually right after "This is to certify that", "Presented to", or "Awarded to"). Return percentages (0-100) relative to the full image dimensions: xPct (left edge X%), yPct (top edge Y% of the name text box), widthPct (width%), heightPct (height%), plus ideal fontSize (for a 1000px wide image, typically 32-56), colorHex (#RRGGBB contrasting with the background and matching the certificate theme), and align ("center", "left", or "right").';
+
+  for (const model of GEMINI_CANDIDATE_MODELS) {
+    try {
+      const response = await ai.models.generateContent({
+        model,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                inlineData: {
+                  mimeType: input.mimeType,
+                  data: input.base64Data,
+                },
+              },
+              { text: instruction },
+            ],
+          },
+        ],
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              xPct: { type: Type.NUMBER },
+              yPct: { type: Type.NUMBER },
+              widthPct: { type: Type.NUMBER },
+              heightPct: { type: Type.NUMBER },
+              fontSize: { type: Type.NUMBER },
+              colorHex: { type: Type.STRING },
+              align: { type: Type.STRING },
+            },
+            required: ['xPct', 'yPct', 'widthPct', 'heightPct', 'fontSize', 'colorHex', 'align'],
+          },
+        },
+      });
+
+      const rawText = (response.text ?? '').trim();
+      if (!rawText) {
+        throw new Error('Gemini returned an empty response while analyzing certificate template.');
+      }
+
+      const parsed = JSON.parse(rawText) as Partial<CertificateNameLayout>;
+      const layout = normalizeCertificateLayout({
+        ...parsed,
+        detectedBy: 'gemini',
+      });
+      return { layout, modelUsed: model };
+    } catch (err) {
+      lastError = err;
+      if (!isRetryableGeminiError(err)) {
+        break;
+      }
+    }
   }
-  if (rawMsg.includes('503') || rawMsg.includes('UNAVAILABLE') || rawMsg.includes('high demand')) {
-    throw new Error('Gemini drafting service is temporarily busy. Please retry in a few seconds.');
-  }
-  throw new Error('Unable to generate email draft via Gemini right now. Please try again.');
+
+  throwFriendlyGeminiError(
+    lastError,
+    'Unable to detect certificate name field via Gemini. You can drag or adjust the placement box manually.',
+  );
 }

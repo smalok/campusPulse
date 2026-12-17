@@ -1255,3 +1255,445 @@ test('Security headers, cross-origin CSRF rejection, and cron secret enforcement
     }
   }
 });
+
+test('Hackathon workflows: pre-uploaded signup claim, signup policy toggle, custom questions, payment gate & webhook, raise attendance rounds, present-only certificates, and post-event feedback', async () => {
+  // Login as Main Admin, Student 1 (Aarav), and Student 2 (Rahul)
+  const adminLogin = await apiJson<{ token: string }>('/api/auth/login', {
+    method: 'POST',
+    body: { email: 'admin@college.edu', password: 'AdminPassword123' },
+  });
+  assert.equal(adminLogin.status, 200);
+  const adminToken = adminLogin.data.token;
+
+  const aaravLogin = await apiJson<{ token: string }>('/api/auth/login', {
+    method: 'POST',
+    body: { email: 'aarav@college.edu', password: 'StudentPassword123' },
+  });
+  assert.equal(aaravLogin.status, 200);
+  const aaravToken = aaravLogin.data.token;
+
+  const rahulLogin = await apiJson<{ token: string }>('/api/auth/login', {
+    method: 'POST',
+    body: { email: 'rahul@college.edu', password: 'StudentPassword123' },
+  });
+  assert.equal(rahulLogin.status, 200);
+  const rahulToken = rahulLogin.data.token;
+
+  // 1. Create a 2-day Hackathon event with custom questions, payment link + webhook, and post-event feedback
+  const now = Date.now();
+  const createHackRes = await apiJson<{
+    event: {
+      id: number;
+      paymentWebhookConfigured: boolean;
+      eventLifecycleState: string;
+    };
+  }>('/api/admin/events', {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      title: 'HackPulse 2026',
+      description: '48-hour collegiate innovation hackathon across Main Auditorium.',
+      eventType: 'Hackathon',
+      eventStartAt: new Date(now - 60 * 60 * 1000).toISOString(),
+      eventEndAt: new Date(now + 47 * 60 * 60 * 1000).toISOString(),
+      attendanceOpenAt: new Date(now - 30 * 60 * 1000).toISOString(),
+      attendanceCloseAt: new Date(now + 2 * 60 * 60 * 1000).toISOString(),
+      registrationMode: 'both',
+      registrationOpenAt: new Date(now - 2 * 60 * 60 * 1000).toISOString(),
+      registrationDeadline: new Date(now + 12 * 60 * 60 * 1000).toISOString(),
+      locationName: 'Main Auditorium',
+      latitude: 13.0108,
+      longitude: 80.2354,
+      radiusMeters: 80,
+      customQuestions: [
+        { id: 'team_name', label: 'Team Name', type: 'text', required: true },
+        { id: 'track', label: 'Track', type: 'select', options: ['AI/ML', 'FinTech'], required: true },
+      ],
+      paymentRequired: true,
+      paymentAmount: 'INR 350',
+      paymentLinkUrl: 'https://payments.example.edu/hackpulse2026',
+      paymentWebhookSecret: 'hack-webhook-secret-2026',
+      feedbackEnabled: true,
+      feedbackQuestions: [
+        { id: 'mentorship', label: 'Mentor Support', type: 'text', required: false },
+      ],
+    },
+  });
+  assert.equal(createHackRes.status, 201);
+  assert.equal(createHackRes.data.event.paymentWebhookConfigured, true);
+  assert.equal(createHackRes.data.event.eventLifecycleState, 'ONGOING');
+  const hackId = createHackRes.data.event.id;
+
+  // 2. Pre-uploaded roster student (not yet signed up) gets an unclaimed account & claims password cleanly via /api/auth/register
+  const importRes = await apiJson<{ importedCount: number }>(
+    `/api/admin/events/${hackId}/students/import`,
+    {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        students: [
+          {
+            studentName: 'Meena Invited',
+            email: 'invited.hacker@college.edu',
+            registerNumber: 'CS22B9901',
+            department: 'CSE',
+            year: '3rd Year',
+            section: 'B',
+          },
+          {
+            studentName: 'Second Invited',
+            email: 'second.invited@college.edu',
+            registerNumber: 'CS22B9902',
+            department: 'IT',
+          },
+        ],
+      },
+    },
+  );
+  assert.equal(importRes.status, 200);
+  assert.equal(importRes.data.importedCount, 2);
+
+  // Under default 'open' policy, invited.hacker@college.edu sets their own password without 409 rejection
+  const invitedClaim = await apiJson<{ token: string; user: { email: string; role: string } }>(
+    '/api/auth/register',
+    {
+      method: 'POST',
+      body: {
+        name: 'Meena Invited',
+        email: 'invited.hacker@college.edu',
+        password: 'MeenaOwnPassword123',
+        registerNumber: 'CS22B9901',
+      },
+    },
+  );
+  assert.equal(invitedClaim.status, 201);
+  assert.equal(invitedClaim.data.user.email, 'invited.hacker@college.edu');
+  assert.equal(invitedClaim.data.user.role, 'student');
+
+  // Verify Main Admin can toggle studentSignupPolicy ('uploaded_only' blocks outsiders while allowing pre-uploaded emails)
+  const policyInit = await apiJson<{ studentSignupPolicy: string }>(
+    '/api/admin/settings/registration-policy',
+    { token: adminToken },
+  );
+  assert.equal(policyInit.status, 200);
+  assert.equal(policyInit.data.studentSignupPolicy, 'open');
+
+  const setRestricted = await apiJson<{ studentSignupPolicy: string }>(
+    '/api/admin/settings/registration-policy',
+    {
+      method: 'PUT',
+      token: adminToken,
+      body: { studentSignupPolicy: 'uploaded_only' },
+    },
+  );
+  assert.equal(setRestricted.status, 200);
+  assert.equal(setRestricted.data.studentSignupPolicy, 'uploaded_only');
+
+  const bootstrapRestricted = await apiJson<{ studentSignupPolicy: string }>('/api/auth/bootstrap-status');
+  assert.equal(bootstrapRestricted.status, 200);
+  assert.equal(bootstrapRestricted.data.studentSignupPolicy, 'uploaded_only');
+
+  const outsiderBlocked = await apiJson('/api/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Random Outsider',
+      email: 'outsider.notinvited@college.edu',
+      password: 'OutsiderPassword123',
+    },
+  });
+  assert.equal(outsiderBlocked.status, 403);
+
+  const secondInvitedClaim = await apiJson<{ user: { email: string } }>('/api/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Second Invited',
+      email: 'second.invited@college.edu',
+      password: 'SecondPassword123',
+    },
+  });
+  assert.equal(secondInvitedClaim.status, 201);
+
+  // Restore default 'open' signup policy
+  const restoreOpen = await apiJson<{ studentSignupPolicy: string }>(
+    '/api/admin/settings/registration-policy',
+    {
+      method: 'PUT',
+      token: adminToken,
+      body: { studentSignupPolicy: 'open' },
+    },
+  );
+  assert.equal(restoreOpen.status, 200);
+  assert.equal(restoreOpen.data.studentSignupPolicy, 'open');
+
+  // 3. Payment Link Click Tracking + Proof Gate + Admin Approve + Automated Webhook
+  const openedRes = await apiJson<{ registration: { paymentStatus: string } }>(
+    `/api/student/events/${hackId}/payment-opened`,
+    { method: 'POST', token: aaravToken },
+  );
+  assert.equal(openedRes.status, 200);
+  assert.equal(openedRes.data.registration.paymentStatus, 'LINK_OPENED');
+
+  // Missing custom question -> 400
+  const missingCustomRes = await apiJson(`/api/student/events/${hackId}/register`, {
+    method: 'POST',
+    token: aaravToken,
+    body: {
+      customResponses: { team_name: 'ByteForce' },
+      paymentTransactionId: 'UTR99887766',
+    },
+  });
+  assert.equal(missingCustomRes.status, 400);
+
+  // Missing UTR -> 400
+  const missingUtrRes = await apiJson(`/api/student/events/${hackId}/register`, {
+    method: 'POST',
+    token: aaravToken,
+    body: {
+      customResponses: { team_name: 'ByteForce', track: 'AI/ML' },
+    },
+  });
+  assert.equal(missingUtrRes.status, 400);
+
+  // Valid custom responses + UTR -> 202 pending verification (not yet eligible!)
+  const aaravSubmit = await apiJson<{
+    pendingVerification: boolean;
+    registration: { id: number; paymentStatus: string };
+  }>(`/api/student/events/${hackId}/register`, {
+    method: 'POST',
+    token: aaravToken,
+    body: {
+      customResponses: { team_name: 'ByteForce', track: 'AI/ML' },
+      paymentTransactionId: 'UTR99887766',
+      paymentNote: 'Paid via college UPI portal',
+    },
+  });
+  assert.equal(aaravSubmit.status, 202);
+  assert.equal(aaravSubmit.data.pendingVerification, true);
+  assert.equal(aaravSubmit.data.registration.paymentStatus, 'PENDING_VERIFICATION');
+
+  // Blocked from marking attendance while payment is unverified
+  const blockedCheckin = await apiJson<{ code: string }>(`/api/student/events/${hackId}/attendance`, {
+    method: 'POST',
+    token: aaravToken,
+    body: { latitude: 13.0108, longitude: 80.2354, accuracyMeters: 10 },
+  });
+  assert.equal(blockedCheckin.status, 403);
+  assert.equal(blockedCheckin.data.code, 'NOT_ELIGIBLE');
+
+  // Admin approves Aarav's payment & enrolls him
+  const approveRes = await apiJson<{ registration: { paymentStatus: string; status: string } }>(
+    `/api/admin/events/${hackId}/registrations/${aaravSubmit.data.registration.id}/verify-payment`,
+    {
+      method: 'POST',
+      token: adminToken,
+      body: { action: 'APPROVE', remarks: 'Verified against UPI ledger' },
+    },
+  );
+  assert.equal(approveRes.status, 200);
+  assert.equal(approveRes.data.registration.paymentStatus, 'PAID');
+  assert.equal(approveRes.data.registration.status, 'REGISTERED');
+
+  // Rahul submits payment proof, then automated payment webhook confirms & enrolls him
+  const rahulSubmit = await apiJson(`/api/student/events/${hackId}/register`, {
+    method: 'POST',
+    token: rahulToken,
+    body: {
+      customResponses: { team_name: 'FinGrid', track: 'FinTech' },
+      paymentTransactionId: 'UTR11223344',
+    },
+  });
+  assert.equal(rahulSubmit.status, 202);
+
+  const badWebhook = await fetch(`${baseUrl}/api/webhooks/payment/${hackId}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-payment-secret': 'wrong-secret' },
+    body: JSON.stringify({ email: 'rahul@college.edu', status: 'captured' }),
+  });
+  assert.equal(badWebhook.status, 401);
+
+  const okWebhook = await fetch(`${baseUrl}/api/webhooks/payment/${hackId}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-payment-secret': 'hack-webhook-secret-2026',
+    },
+    body: JSON.stringify({
+      email: 'rahul@college.edu',
+      transactionId: 'RAZOR_PAY_5566',
+      status: 'captured',
+    }),
+  });
+  assert.equal(okWebhook.status, 200);
+
+  // 4. Multi-Session Attendance: Round 1 + Raise Round 2 + Early Close
+  const round1Checkin = await apiJson<{ record: { status: string; sessionId: number } }>(
+    `/api/student/events/${hackId}/attendance`,
+    {
+      method: 'POST',
+      token: aaravToken,
+      body: { latitude: 13.0108, longitude: 80.2354, accuracyMeters: 12 },
+    },
+  );
+  assert.equal(round1Checkin.status, 201);
+  assert.equal(round1Checkin.data.record.status, 'PRESENT');
+
+  const raiseRound2 = await apiJson<{ session: { id: number; label: string } }>(
+    `/api/admin/events/${hackId}/attendance-sessions`,
+    {
+      method: 'POST',
+      token: adminToken,
+      body: { label: 'Day 2 Morning Check-in', durationMinutes: 45 },
+    },
+  );
+  assert.equal(raiseRound2.status, 201);
+  assert.equal(raiseRound2.data.session.label, 'Day 2 Morning Check-in');
+  const round2Id = raiseRound2.data.session.id;
+
+  // Aarav checks into Round 2 as well (Rahul & invited students do NOT attend)
+  const round2Checkin = await apiJson<{ record: { sessionId: number } }>(
+    `/api/student/events/${hackId}/attendance`,
+    {
+      method: 'POST',
+      token: aaravToken,
+      body: { sessionId: round2Id, latitude: 13.0108, longitude: 80.2354, accuracyMeters: 15 },
+    },
+  );
+  assert.equal(round2Checkin.status, 201);
+  assert.equal(round2Checkin.data.record.sessionId, round2Id);
+
+  const closeRound2 = await apiJson(
+    `/api/admin/events/${hackId}/attendance-sessions/${round2Id}/close`,
+    { method: 'PATCH', token: adminToken },
+  );
+  assert.equal(closeRound2.status, 200);
+
+  // 5. Certificates: Upload PNG template -> adjust layout -> preview PDF -> issue strictly to PRESENT students
+  const pngTemplate =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const uploadTpl = await apiJson<{ saved: boolean; mime: string }>(
+    `/api/admin/events/${hackId}/certificate/template`,
+    {
+      method: 'PUT',
+      token: adminToken,
+      body: { templateDataUrl: pngTemplate },
+    },
+  );
+  assert.equal(uploadTpl.status, 200);
+  assert.equal(uploadTpl.data.saved, true);
+  assert.equal(uploadTpl.data.mime, 'image/png');
+
+  const saveLayout = await apiJson<{ layout: { yPct: number; align: string } }>(
+    `/api/admin/events/${hackId}/certificate/layout`,
+    {
+      method: 'PUT',
+      token: adminToken,
+      body: { xPct: 15, yPct: 48, widthPct: 70, fontSize: 30, colorHex: '#1E293B', align: 'center' },
+    },
+  );
+  assert.equal(saveLayout.status, 200);
+  assert.equal(saveLayout.data.layout.yPct, 48);
+
+  const previewPdfRes = await fetch(`${baseUrl}/api/admin/events/${hackId}/certificate/preview`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify({ recipientName: 'Sample Participant' }),
+  });
+  assert.equal(previewPdfRes.status, 200);
+  assert.match(previewPdfRes.headers.get('content-type') || '', /application\/pdf/);
+  const previewBuf = Buffer.from(await previewPdfRes.arrayBuffer());
+  assert.equal(previewBuf.subarray(0, 5).toString('utf8'), '%PDF-');
+
+  // Issue certificates (only Aarav is PRESENT; Rahul + Meena + Second Invited are skipped!)
+  const issueRes = await apiJson<{
+    issuedCount: number;
+    skippedNonAttended: number;
+    certificates: Array<{ recipientEmail: string }>;
+  }>(`/api/admin/events/${hackId}/certificate/issue`, {
+    method: 'POST',
+    token: adminToken,
+    body: { sendEmail: false },
+  });
+  assert.equal(issueRes.status, 200);
+  assert.equal(issueRes.data.issuedCount, 1);
+  assert.equal(issueRes.data.skippedNonAttended, 3);
+  assert.equal(issueRes.data.certificates[0].recipientEmail, 'aarav@college.edu');
+
+  // Attended Aarav downloads certificate PDF; non-attended Rahul is rejected (403)
+  const aaravCertRes = await fetch(`${baseUrl}/api/student/events/${hackId}/certificate`, {
+    headers: { Authorization: `Bearer ${aaravToken}` },
+  });
+  assert.equal(aaravCertRes.status, 200);
+  assert.match(aaravCertRes.headers.get('content-type') || '', /application\/pdf/);
+  const aaravCertBuf = Buffer.from(await aaravCertRes.arrayBuffer());
+  assert.equal(aaravCertBuf.subarray(0, 5).toString('utf8'), '%PDF-');
+
+  const rahulCertRes = await fetch(`${baseUrl}/api/student/events/${hackId}/certificate`, {
+    headers: { Authorization: `Bearer ${rahulToken}` },
+  });
+  assert.equal(rahulCertRes.status, 403);
+
+  // 6. Post-event feedback blocked while ONGOING, allowed once COMPLETED, and exported in Excel
+  const earlyFeedback = await apiJson(`/api/student/events/${hackId}/feedback`, {
+    method: 'POST',
+    token: aaravToken,
+    body: { overallRating: 5, comments: 'Too early!' },
+  });
+  assert.equal(earlyFeedback.status, 400);
+
+  const completeHackRes = await apiJson(`/api/admin/events/${hackId}`, {
+    method: 'PUT',
+    token: adminToken,
+    body: {
+      eventStartAt: new Date(now - 5 * 60 * 60 * 1000).toISOString(),
+      eventEndAt: new Date(now - 30 * 60 * 1000).toISOString(),
+      attendanceOpenAt: new Date(now - 4 * 60 * 60 * 1000).toISOString(),
+      attendanceCloseAt: new Date(now - 30 * 60 * 1000).toISOString(),
+    },
+  });
+  assert.equal(completeHackRes.status, 200);
+
+  const submitFeedback = await apiJson<{ feedback: { overallRating: number } }>(
+    `/api/student/events/${hackId}/feedback`,
+    {
+      method: 'POST',
+      token: aaravToken,
+      body: {
+        overallRating: 5,
+        comments: 'Best multi-day hackathon experience!',
+        answers: { mentorship: 'Mentors were super helpful' },
+      },
+    },
+  );
+  assert.equal(submitFeedback.status, 201);
+  assert.equal(submitFeedback.data.feedback.overallRating, 5);
+
+  const detailRes = await apiJson<{
+    feedbackSummary: { count: number; averageRating: number };
+    feedbackEntries: Array<{ comments: string }>;
+    registrations: Array<{ email: string }>;
+    certificates: Array<{ recipientEmail: string }>;
+    sessions: Array<{ id: number }>;
+  }>(`/api/admin/events/${hackId}`, { token: adminToken });
+  assert.equal(detailRes.status, 200);
+  assert.equal(detailRes.data.feedbackSummary.count, 1);
+  assert.equal(detailRes.data.feedbackSummary.averageRating, 5);
+  assert.equal(detailRes.data.feedbackEntries[0].comments, 'Best multi-day hackathon experience!');
+  assert.equal(detailRes.data.certificates.length, 1);
+  assert.ok(detailRes.data.sessions.length >= 2);
+  assert.ok(detailRes.data.registrations.length >= 2);
+
+  // Verify Excel workbook includes Attendance Report, Registrations & Payments, and Feedback tabs
+  const excelRes = await fetch(`${baseUrl}/api/admin/events/${hackId}/export-excel`, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(excelRes.status, 200);
+  const excelBuf = Buffer.from(await excelRes.arrayBuffer());
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(excelBuf as unknown as ArrayBuffer);
+  assert.ok(wb.getWorksheet('Attendance Report'));
+  assert.ok(wb.getWorksheet('Registrations & Payments'));
+  assert.ok(wb.getWorksheet('Feedback'));
+});

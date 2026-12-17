@@ -1,5 +1,13 @@
+import type {
+  CertificateNameLayout,
+  CustomRegistrationField,
+  FeedbackQuestionField,
+} from '../types/index.ts';
+
 export type AttendanceWindowState = 'UPCOMING' | 'OPEN' | 'CLOSED';
 export type EffectiveAttendanceStatus = 'PRESENT' | 'PENDING' | 'ABSENT';
+export type EventLifecycleState = 'UPCOMING' | 'ONGOING' | 'COMPLETED';
+export type RegistrationWindowState = 'OPEN' | 'NOT_OPEN_YET' | 'CLOSED';
 
 export interface AttendanceWindowInput {
   attendanceOpenAt: Date | string;
@@ -21,6 +29,170 @@ export function getAttendanceWindowState(input: AttendanceWindowInput): Attendan
   if (now.getTime() < openAt.getTime()) return 'UPCOMING';
   if (now.getTime() > closeAt.getTime()) return 'CLOSED';
   return 'OPEN';
+}
+
+export function resolveMultiSessionWindowState(
+  sessions: Array<{ opensAt: Date | string; closesAt: Date | string }>,
+  fallback: AttendanceWindowInput,
+): AttendanceWindowState {
+  if (!sessions.length) {
+    return getAttendanceWindowState(fallback);
+  }
+  const now = fallback.now ?? new Date();
+  let hasUpcoming = false;
+  for (const session of sessions) {
+    const state = getAttendanceWindowState({
+      attendanceOpenAt: session.opensAt,
+      attendanceCloseAt: session.closesAt,
+      now,
+    });
+    if (state === 'OPEN') return 'OPEN';
+    if (state === 'UPCOMING') hasUpcoming = true;
+  }
+  return hasUpcoming ? 'UPCOMING' : 'CLOSED';
+}
+
+export function getEventLifecycleState(input: {
+  eventStartAt?: Date | string | null;
+  eventEndAt?: Date | string | null;
+  attendanceOpenAt: Date | string;
+  attendanceCloseAt: Date | string;
+  now?: Date;
+}): EventLifecycleState {
+  const now = (input.now ?? new Date()).getTime();
+  const start = new Date(input.eventStartAt || input.attendanceOpenAt).getTime();
+  const end = new Date(input.eventEndAt || input.attendanceCloseAt).getTime();
+  if (now < start) return 'UPCOMING';
+  if (now > end) return 'COMPLETED';
+  return 'ONGOING';
+}
+
+export function getRegistrationWindowState(input: {
+  registrationOpenAt?: Date | string | null;
+  registrationDeadline?: Date | string | null;
+  eventEndAt?: Date | string | null;
+  attendanceCloseAt: Date | string;
+  now?: Date;
+}): RegistrationWindowState {
+  const now = (input.now ?? new Date()).getTime();
+  const openAt = input.registrationOpenAt ? new Date(input.registrationOpenAt).getTime() : null;
+  const closeAt = input.registrationDeadline
+    ? new Date(input.registrationDeadline).getTime()
+    : new Date(input.eventEndAt || input.attendanceCloseAt).getTime();
+
+  if (openAt !== null && Number.isFinite(openAt) && now < openAt) {
+    return 'NOT_OPEN_YET';
+  }
+  if (Number.isFinite(closeAt) && now > closeAt) {
+    return 'CLOSED';
+  }
+  return 'OPEN';
+}
+
+export const DEFAULT_CERTIFICATE_LAYOUT: CertificateNameLayout = {
+  xPct: 20,
+  yPct: 44,
+  widthPct: 60,
+  heightPct: 10,
+  fontSize: 40,
+  colorHex: '#0F172A',
+  align: 'center',
+  detectedBy: 'manual',
+};
+
+export function safeParseCustomQuestions(raw?: string | null): CustomRegistrationField[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const allowedTypes = new Set(['text', 'textarea', 'number', 'url', 'select']);
+    return parsed
+      .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
+      .map((item, idx) => ({
+        id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `field_${idx + 1}`,
+        label: typeof item.label === 'string' ? item.label.trim() : `Field ${idx + 1}`,
+        type: allowedTypes.has(String(item.type))
+          ? (item.type as CustomRegistrationField['type'])
+          : 'text',
+        required: Boolean(item.required),
+        placeholder: typeof item.placeholder === 'string' ? item.placeholder.trim() : undefined,
+        options: Array.isArray(item.options)
+          ? item.options.map((o) => String(o).trim()).filter(Boolean)
+          : undefined,
+      }))
+      .filter((item) => item.label.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+export function safeParseFeedbackQuestions(raw?: string | null): FeedbackQuestionField[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
+      .map((item, idx) => ({
+        id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `fb_${idx + 1}`,
+        label: typeof item.label === 'string' ? item.label.trim() : `Question ${idx + 1}`,
+        type: item.type === 'rating' ? ('rating' as const) : ('text' as const),
+        required: Boolean(item.required),
+      }))
+      .filter((item) => item.label.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+export function safeParseStringRecord(raw?: string | null): Record<string, string> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (v !== undefined && v !== null) {
+        out[k] = String(v).trim();
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function normalizeCertificateLayout(
+  input?: Partial<CertificateNameLayout> | null,
+): CertificateNameLayout {
+  const clamp = (val: unknown, min: number, max: number, fallback: number) => {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, Math.round(n * 10) / 10));
+  };
+  const rawHex = typeof input?.colorHex === 'string' ? input.colorHex.trim() : '';
+  const colorHex = /^#[0-9a-fA-F]{6}$/.test(rawHex) ? rawHex.toUpperCase() : '#0F172A';
+  const align = input?.align === 'left' || input?.align === 'right' ? input.align : 'center';
+
+  return {
+    xPct: clamp(input?.xPct, 0, 90, DEFAULT_CERTIFICATE_LAYOUT.xPct),
+    yPct: clamp(input?.yPct, 0, 92, DEFAULT_CERTIFICATE_LAYOUT.yPct),
+    widthPct: clamp(input?.widthPct, 10, 100, DEFAULT_CERTIFICATE_LAYOUT.widthPct),
+    heightPct: clamp(input?.heightPct, 3, 40, DEFAULT_CERTIFICATE_LAYOUT.heightPct),
+    fontSize: clamp(input?.fontSize, 14, 120, DEFAULT_CERTIFICATE_LAYOUT.fontSize),
+    colorHex,
+    align,
+    detectedBy: input?.detectedBy === 'gemini' ? 'gemini' : 'manual',
+  };
+}
+
+export function safeParseCertificateLayout(raw?: string | null): CertificateNameLayout {
+  if (!raw) return { ...DEFAULT_CERTIFICATE_LAYOUT };
+  try {
+    return normalizeCertificateLayout(JSON.parse(raw) as Partial<CertificateNameLayout>);
+  } catch {
+    return { ...DEFAULT_CERTIFICATE_LAYOUT };
+  }
 }
 
 export function resolveStudentAttendanceStatus(

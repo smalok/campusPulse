@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
 import { rateLimit } from 'express-rate-limit';
 import multer from 'multer';
-import { and, desc, eq, gte, inArray, isNull, ne } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, ne } from 'drizzle-orm';
 import Papa from 'papaparse';
 import { db } from '../db/index.ts';
 import {
@@ -10,9 +10,13 @@ import {
   attendanceAttempts,
   attendanceModifications,
   attendanceRecords,
+  attendanceSessions,
   auditLogs,
   emailLogs,
+  eventCertificates,
   eventEligibleStudents,
+  eventFeedback,
+  eventRegistrations,
   events,
   mailSettings,
   users,
@@ -22,6 +26,7 @@ import {
   ensureAdminElevation,
   hashPassword,
   isConfiguredAdminEmail,
+  linkPendingRecordsToUser,
   requireAdmin,
   requireAuth,
   requireMainAdmin,
@@ -47,12 +52,34 @@ import {
 } from './email.ts';
 import type { AdminAccountItem } from '../types/index.ts';
 import { generateEventAttendanceWorkbook, parseSpreadsheetBuffer } from './excel.ts';
+import { createHackathonRouter } from './hackathonRoutes.ts';
+import {
+  ensureEventSessions,
+  ensureUnclaimedUsersForRoster,
+  getStudentSignupPolicy,
+  logAudit,
+  parseCustomResponseJson,
+  parsePositiveInt,
+  resolveEventSchedule,
+  resolveEventWindowWithSessions,
+  sanitizeCustomQuestionsInput,
+  sanitizeFeedbackQuestionsInput,
+  serializeEventBase,
+  serializeWindowForSession,
+  validateCustomResponses,
+  validatePaymentLinkUrl,
+} from './hackathonHelpers.ts';
 import { isValidCoordinate, validateAttendanceGeofence } from '../utils/geo.ts';
 import {
   buildAttendanceExcelFilename,
   computeEventStats,
   getAttendanceWindowState,
+  getEventLifecycleState,
+  getRegistrationWindowState,
   resolveStudentAttendanceStatus,
+  safeParseCustomQuestions,
+  safeParseFeedbackQuestions,
+  safeParseStringRecord,
 } from '../utils/attendance.ts';
 import {
   buildSafeGoogleSheetsCsvUrl,
@@ -113,33 +140,6 @@ function getAppUrl(req: Request): string {
   return `${proto}://${host}`;
 }
 
-async function logAudit(
-  actor: { id: number | null; email: string },
-  action: string,
-  entityType: string,
-  entityId: string | number | null,
-  details: string,
-): Promise<void> {
-  try {
-    await db.insert(auditLogs).values({
-      actorUserId: actor.id,
-      actorEmail: actor.email,
-      action,
-      entityType,
-      entityId: entityId != null ? String(entityId) : null,
-      details,
-    });
-  } catch (err) {
-    console.error('Failed to write audit log:', err);
-  }
-}
-
-function parsePositiveInt(val: string): number | null {
-  const n = Number(val);
-  if (!Number.isInteger(n) || n <= 0) return null;
-  return n;
-}
-
 function toAdminAccountItem(row: typeof users.$inferSelect): AdminAccountItem {
   return {
     id: row.id,
@@ -163,6 +163,8 @@ export function createApiRouter(): Router {
     next();
   });
 
+  router.use(createHackathonRouter());
+
   // ---------------------------------------------------------------------------
   // 1. AUTHENTICATION & ACCOUNT ROUTES
   // ---------------------------------------------------------------------------
@@ -175,7 +177,8 @@ export function createApiRouter(): Router {
         .where(eq(users.role, 'admin'))
         .limit(1);
       const hasLocalAdmin = admins.length > 0;
-      res.json({ hasLocalAdmin });
+      const studentSignupPolicy = await getStudentSignupPolicy();
+      res.json({ hasLocalAdmin, studentSignupPolicy });
     } catch (error) {
       console.error('Bootstrap status failed:', error);
       res.status(500).json({ error: 'Failed to inspect initialization status.' });
@@ -305,46 +308,82 @@ export function createApiRouter(): Router {
       }
 
       const existing = await db
-        .select({ id: users.id })
+        .select()
         .from(users)
         .where(eq(users.email, normalizedEmail))
         .limit(1);
 
+      let registeredUser: typeof users.$inferSelect;
+
       if (existing[0]) {
-        res.status(409).json({
-          error: 'An account with this email already exists. Please sign in instead.',
-        });
-        return;
+        const isUnclaimedInvite =
+          existing[0].uid.startsWith('invited:') &&
+          !existing[0].passwordHash &&
+          existing[0].role === 'student';
+
+        if (!isUnclaimedInvite) {
+          res.status(409).json({
+            error: 'An account with this email already exists. Please sign in instead.',
+          });
+          return;
+        }
+
+        // Uploaded/pre-invited student claiming their account and setting their own password
+        const [claimed] = await db
+          .update(users)
+          .set({
+            uid: `local:${crypto.randomUUID()}`,
+            name: trimmedName,
+            passwordHash: hashPassword(password),
+            registerNumber: registerNumber?.trim() || existing[0].registerNumber,
+            department: department?.trim() || existing[0].department,
+            year: year?.trim() || existing[0].year,
+            section: section?.trim() || existing[0].section,
+            emailVerified: true,
+          })
+          .where(eq(users.id, existing[0].id))
+          .returning();
+
+        registeredUser = claimed;
+      } else {
+        const signupPolicy = await getStudentSignupPolicy();
+        if (signupPolicy === 'uploaded_only') {
+          const [invitedOnRoster] = await db
+            .select({ id: eventEligibleStudents.id })
+            .from(eventEligibleStudents)
+            .where(eq(eventEligibleStudents.email, normalizedEmail))
+            .limit(1);
+          if (!invitedOnRoster) {
+            res.status(403).json({
+              error:
+                'Sign-up is currently restricted to students added by an event administrator. Please enter the college email uploaded by your coordinator.',
+            });
+            return;
+          }
+        }
+
+        const [created] = await db
+          .insert(users)
+          .values({
+            uid: `local:${crypto.randomUUID()}`,
+            email: normalizedEmail,
+            name: trimmedName,
+            role: 'student',
+            passwordHash: hashPassword(password),
+            registerNumber: registerNumber?.trim() || null,
+            department: department?.trim() || null,
+            year: year?.trim() || null,
+            section: section?.trim() || null,
+            emailVerified: true,
+          })
+          .returning();
+        registeredUser = created;
       }
 
-      const [created] = await db
-        .insert(users)
-        .values({
-          uid: `local:${crypto.randomUUID()}`,
-          email: normalizedEmail,
-          name: trimmedName,
-          role: 'student',
-          passwordHash: hashPassword(password),
-          registerNumber: registerNumber?.trim() || null,
-          department: department?.trim() || null,
-          year: year?.trim() || null,
-          section: section?.trim() || null,
-          emailVerified: true,
-        })
-        .returning();
+      // Link any pre-imported eligible event rows, responses, registrations, feedback & certificates
+      await linkPendingRecordsToUser(registeredUser.id, normalizedEmail);
 
-      // Link any pre-imported eligible event rows and absentee threads matching this email
-      await db
-        .update(eventEligibleStudents)
-        .set({ userId: created.id })
-        .where(and(eq(eventEligibleStudents.email, normalizedEmail), isNull(eventEligibleStudents.userId)));
-
-      await db
-        .update(absenteeResponses)
-        .set({ userId: created.id })
-        .where(and(eq(absenteeResponses.studentEmail, normalizedEmail), isNull(absenteeResponses.userId)));
-
-      const authUser = toAuthUser(created);
+      const authUser = toAuthUser(registeredUser);
       const token = signSessionToken(authUser);
       setSessionCookie(req, res, token);
 
@@ -1087,7 +1126,9 @@ export function createApiRouter(): Router {
       const allEvents = await db.select().from(events).orderBy(desc(events.attendanceOpenAt));
       const allEligible = await db.select().from(eventEligibleStudents);
       const allAttendance = await db.select().from(attendanceRecords);
+      const allSessions = await db.select().from(attendanceSessions);
       const allResponses = await db.select().from(absenteeResponses);
+      const allRegistrations = await db.select().from(eventRegistrations);
       const recentAudit = await db
         .select()
         .from(auditLogs)
@@ -1099,10 +1140,29 @@ export function createApiRouter(): Router {
         eligibleByEvent.set(s.eventId, (eligibleByEvent.get(s.eventId) || 0) + 1);
       }
 
-      const presentByEvent = new Map<number, number>();
+      const presentStudentSetByEvent = new Map<number, Set<number>>();
       for (const r of allAttendance) {
         if (r.status === 'PRESENT') {
-          presentByEvent.set(r.eventId, (presentByEvent.get(r.eventId) || 0) + 1);
+          let set = presentStudentSetByEvent.get(r.eventId);
+          if (!set) {
+            set = new Set<number>();
+            presentStudentSetByEvent.set(r.eventId, set);
+          }
+          set.add(r.eligibleStudentId);
+        }
+      }
+
+      const sessionsByEvent = new Map<number, Array<typeof attendanceSessions.$inferSelect>>();
+      for (const sess of allSessions) {
+        const list = sessionsByEvent.get(sess.eventId) || [];
+        list.push(sess);
+        sessionsByEvent.set(sess.eventId, list);
+      }
+
+      const pendingPaymentsByEvent = new Map<number, number>();
+      for (const reg of allRegistrations) {
+        if (reg.paymentStatus === 'PENDING_VERIFICATION') {
+          pendingPaymentsByEvent.set(reg.eventId, (pendingPaymentsByEvent.get(reg.eventId) || 0) + 1);
         }
       }
 
@@ -1120,9 +1180,10 @@ export function createApiRouter(): Router {
       let totalPending = 0;
 
       const eventSummaries = allEvents.map((ev) => {
-        const windowState = getAttendanceWindowState(ev);
+        const evSessions = sessionsByEvent.get(ev.id) || [];
+        const windowState = resolveEventWindowWithSessions(ev, evSessions);
         const eligibleCount = eligibleByEvent.get(ev.id) || 0;
-        const presentCount = presentByEvent.get(ev.id) || 0;
+        const presentCount = presentStudentSetByEvent.get(ev.id)?.size || 0;
         const stats = computeEventStats(eligibleCount, presentCount, windowState);
         const respMeta = responsesByEvent.get(ev.id) || { total: 0, pendingReview: 0 };
 
@@ -1132,8 +1193,10 @@ export function createApiRouter(): Router {
         totalPending += stats.pendingCount;
 
         return {
-          ...ev,
+          ...serializeEventBase(ev),
           windowState,
+          sessionCount: evSessions.length || 1,
+          pendingPaymentCount: pendingPaymentsByEvent.get(ev.id) || 0,
           ...stats,
           responseCount: respMeta.total,
           pendingResponseReviewCount: respMeta.pendingReview,
@@ -1165,25 +1228,27 @@ export function createApiRouter(): Router {
 
   router.post('/admin/events', requireAuth, requireAdmin, async (req: AuthRequest, res: Response) => {
     try {
+      const body = req.body as Record<string, unknown>;
       const {
         title,
         description,
         eventType,
-        eventDate,
-        startTime,
-        endTime,
-        attendanceOpenAt,
-        attendanceCloseAt,
         locationName,
         latitude,
         longitude,
         radiusMeters,
         registrationMode,
-        registrationDeadline,
+        customQuestions,
+        paymentRequired,
+        paymentAmount,
+        paymentLinkUrl,
+        paymentWebhookSecret,
+        feedbackEnabled,
+        feedbackQuestions,
         reminderEnabled,
         reminderScheduleType,
         reminderSendAt,
-      } = req.body as Record<string, unknown>;
+      } = body;
 
       if (typeof title !== 'string' || title.trim().length < 3) {
         res.status(400).json({ error: 'Event name must be at least 3 characters.' });
@@ -1191,10 +1256,6 @@ export function createApiRouter(): Router {
       }
       if (typeof description !== 'string' || description.trim().length < 5) {
         res.status(400).json({ error: 'Please provide an event description.' });
-        return;
-      }
-      if (typeof eventDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(eventDate)) {
-        res.status(400).json({ error: 'Valid event date (YYYY-MM-DD) is required.' });
         return;
       }
       if (typeof locationName !== 'string' || locationName.trim().length < 2) {
@@ -1214,21 +1275,27 @@ export function createApiRouter(): Router {
         return;
       }
 
-      const resolvedStart = typeof startTime === 'string' && /^\d{2}:\d{2}$/.test(startTime) ? startTime : null;
-      const resolvedEnd = typeof endTime === 'string' && /^\d{2}:\d{2}$/.test(endTime) ? endTime : null;
-      if (!resolvedStart || !resolvedEnd || resolvedEnd <= resolvedStart) {
-        res.status(400).json({ error: 'Valid start time and end time (HH:mm, end after start) are required.' });
+      const scheduleRes = resolveEventSchedule(body);
+      if (scheduleRes.ok === false) {
+        res.status(400).json({ error: scheduleRes.error });
         return;
       }
+      const { schedule } = scheduleRes;
 
-      const openDate = new Date(String(attendanceOpenAt));
-      const closeDate = new Date(String(attendanceCloseAt));
-      if (Number.isNaN(openDate.getTime()) || Number.isNaN(closeDate.getTime())) {
-        res.status(400).json({ error: 'Valid attendance open and close timestamps are required.' });
+      const isPaymentRequired = Boolean(paymentRequired);
+      let validatedPaymentLink: string | null = null;
+      try {
+        validatedPaymentLink = validatePaymentLinkUrl(paymentLinkUrl);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Invalid payment link URL.',
+        });
         return;
       }
-      if (closeDate.getTime() <= openDate.getTime()) {
-        res.status(400).json({ error: 'Attendance closing time must be after opening time.' });
+      if (isPaymentRequired && !validatedPaymentLink) {
+        res.status(400).json({
+          error: 'Please enter a valid payment link URL when paid registration is enabled.',
+        });
         return;
       }
 
@@ -1237,9 +1304,9 @@ export function createApiRouter(): Router {
       const remType = typeof reminderScheduleType === 'string' ? reminderScheduleType : '1_hour';
       if (enableRem) {
         if (remType === '1_day') {
-          computedReminderAt = new Date(openDate.getTime() - 24 * 60 * 60 * 1000);
+          computedReminderAt = new Date(schedule.attendanceOpenAt.getTime() - 24 * 60 * 60 * 1000);
         } else if (remType === '1_hour') {
-          computedReminderAt = new Date(openDate.getTime() - 60 * 60 * 1000);
+          computedReminderAt = new Date(schedule.attendanceOpenAt.getTime() - 60 * 60 * 1000);
         } else {
           const customDt = reminderSendAt ? new Date(String(reminderSendAt)) : new Date(NaN);
           if (Number.isNaN(customDt.getTime())) {
@@ -1250,9 +1317,11 @@ export function createApiRouter(): Router {
         }
       }
 
-      const regDeadline =
-        registrationDeadline && !Number.isNaN(new Date(String(registrationDeadline)).getTime())
-          ? new Date(String(registrationDeadline))
+      const sanitizedQuestions = sanitizeCustomQuestionsInput(customQuestions);
+      const sanitizedFeedbackQuestions = sanitizeFeedbackQuestionsInput(feedbackQuestions);
+      const webhookSecret =
+        typeof paymentWebhookSecret === 'string' && paymentWebhookSecret.trim()
+          ? paymentWebhookSecret.trim()
           : null;
 
       const [created] = await db
@@ -1261,24 +1330,47 @@ export function createApiRouter(): Router {
           title: title.trim(),
           description: description.trim(),
           eventType: typeof eventType === 'string' && eventType.trim() ? eventType.trim() : 'Workshop',
-          eventDate,
-          startTime: resolvedStart,
-          endTime: resolvedEnd,
-          attendanceOpenAt: openDate,
-          attendanceCloseAt: closeDate,
+          eventDate: schedule.eventDate,
+          startTime: schedule.startTime,
+          endTime: schedule.endTime,
+          eventStartAt: schedule.eventStartAt,
+          eventEndAt: schedule.eventEndAt,
+          attendanceOpenAt: schedule.attendanceOpenAt,
+          attendanceCloseAt: schedule.attendanceCloseAt,
           locationName: locationName.trim(),
           latitude: lat,
           longitude: lng,
           radiusMeters: Math.round(radius),
           registrationMode:
             registrationMode === 'open' || registrationMode === 'both' ? registrationMode : 'upload',
-          registrationDeadline: regDeadline,
+          registrationOpenAt: schedule.registrationOpenAt,
+          registrationDeadline: schedule.registrationDeadline,
+          customQuestionsJson: JSON.stringify(sanitizedQuestions),
+          paymentRequired: isPaymentRequired,
+          paymentAmount:
+            typeof paymentAmount === 'string' && paymentAmount.trim() ? paymentAmount.trim() : null,
+          paymentLinkUrl: validatedPaymentLink,
+          paymentWebhookSecret: webhookSecret,
+          feedbackEnabled: feedbackEnabled === undefined ? true : Boolean(feedbackEnabled),
+          feedbackQuestionsJson: JSON.stringify(sanitizedFeedbackQuestions),
           reminderEnabled: enableRem,
           reminderScheduleType: remType,
           reminderSendAt: computedReminderAt,
           createdByUserId: req.authUser!.id,
         })
         .returning();
+
+      await db.insert(attendanceSessions).values({
+        eventId: created.id,
+        label:
+          typeof body.initialSessionLabel === 'string' && body.initialSessionLabel.trim()
+            ? body.initialSessionLabel.trim().slice(0, 80)
+            : 'Session 1',
+        opensAt: schedule.attendanceOpenAt,
+        closesAt: schedule.attendanceCloseAt,
+        isRaisedLive: false,
+        createdByUserId: req.authUser!.id,
+      });
 
       await logAudit(
         { id: req.authUser!.id, email: req.authUser!.email },
@@ -1288,7 +1380,7 @@ export function createApiRouter(): Router {
         `Created ${created.eventType} "${created.title}" at ${created.locationName} (radius ${created.radiusMeters}m).`,
       );
 
-      res.status(201).json({ event: created });
+      res.status(201).json({ event: serializeEventBase(created) });
     } catch (error) {
       console.error('Create event failed:', error);
       res.status(500).json({ error: 'Failed to create event.' });
@@ -1320,21 +1412,32 @@ export function createApiRouter(): Router {
         return;
       }
 
-      const openDate = body.attendanceOpenAt
-        ? new Date(String(body.attendanceOpenAt))
-        : existing[0].attendanceOpenAt;
-      const closeDate = body.attendanceCloseAt
-        ? new Date(String(body.attendanceCloseAt))
-        : existing[0].attendanceCloseAt;
-      if (closeDate.getTime() <= openDate.getTime()) {
-        res.status(400).json({ error: 'Attendance close time must be after open time.' });
+      const scheduleRes = resolveEventSchedule(body, existing[0]);
+      if (scheduleRes.ok === false) {
+        res.status(400).json({ error: scheduleRes.error });
         return;
       }
+      const { schedule } = scheduleRes;
 
-      const resolvedStart = typeof body.startTime === 'string' ? body.startTime : existing[0].startTime;
-      const resolvedEnd = typeof body.endTime === 'string' ? body.endTime : existing[0].endTime;
-      if (!/^\d{2}:\d{2}$/.test(resolvedStart) || !/^\d{2}:\d{2}$/.test(resolvedEnd) || resolvedEnd <= resolvedStart) {
-        res.status(400).json({ error: 'Valid start time and end time (HH:mm, end after start) are required.' });
+      const isPaymentRequired =
+        body.paymentRequired !== undefined
+          ? Boolean(body.paymentRequired)
+          : existing[0].paymentRequired;
+      let validatedPaymentLink = existing[0].paymentLinkUrl;
+      if (body.paymentLinkUrl !== undefined) {
+        try {
+          validatedPaymentLink = validatePaymentLinkUrl(body.paymentLinkUrl);
+        } catch (err) {
+          res.status(400).json({
+            error: err instanceof Error ? err.message : 'Invalid payment link URL.',
+          });
+          return;
+        }
+      }
+      if (isPaymentRequired && !validatedPaymentLink) {
+        res.status(400).json({
+          error: 'Please enter a valid payment link URL when paid registration is enabled.',
+        });
         return;
       }
 
@@ -1349,9 +1452,9 @@ export function createApiRouter(): Router {
       let computedReminderAt: Date | null = null;
       if (enableRem) {
         if (remType === '1_day') {
-          computedReminderAt = new Date(openDate.getTime() - 24 * 60 * 60 * 1000);
+          computedReminderAt = new Date(schedule.attendanceOpenAt.getTime() - 24 * 60 * 60 * 1000);
         } else if (remType === '1_hour') {
-          computedReminderAt = new Date(openDate.getTime() - 60 * 60 * 1000);
+          computedReminderAt = new Date(schedule.attendanceOpenAt.getTime() - 60 * 60 * 1000);
         } else {
           const customRaw = body.reminderSendAt ?? existing[0].reminderSendAt;
           const customDt = customRaw ? new Date(String(customRaw)) : new Date(NaN);
@@ -1377,12 +1480,13 @@ export function createApiRouter(): Router {
             typeof body.description === 'string' ? body.description.trim() : existing[0].description,
           eventType:
             typeof body.eventType === 'string' ? body.eventType.trim() : existing[0].eventType,
-          eventDate:
-            typeof body.eventDate === 'string' ? body.eventDate.trim() : existing[0].eventDate,
-          startTime: resolvedStart,
-          endTime: resolvedEnd,
-          attendanceOpenAt: openDate,
-          attendanceCloseAt: closeDate,
+          eventDate: schedule.eventDate,
+          startTime: schedule.startTime,
+          endTime: schedule.endTime,
+          eventStartAt: schedule.eventStartAt,
+          eventEndAt: schedule.eventEndAt,
+          attendanceOpenAt: schedule.attendanceOpenAt,
+          attendanceCloseAt: schedule.attendanceCloseAt,
           locationName:
             typeof body.locationName === 'string'
               ? body.locationName.trim()
@@ -1396,12 +1500,34 @@ export function createApiRouter(): Router {
             body.registrationMode === 'upload'
               ? body.registrationMode
               : existing[0].registrationMode,
-          registrationDeadline:
-            body.registrationDeadline === null
-              ? null
-              : body.registrationDeadline
-                ? new Date(String(body.registrationDeadline))
-                : existing[0].registrationDeadline,
+          registrationOpenAt: schedule.registrationOpenAt,
+          registrationDeadline: schedule.registrationDeadline,
+          ...(body.customQuestions !== undefined
+            ? { customQuestionsJson: JSON.stringify(sanitizeCustomQuestionsInput(body.customQuestions)) }
+            : {}),
+          paymentRequired: isPaymentRequired,
+          ...(body.paymentAmount !== undefined
+            ? {
+                paymentAmount:
+                  typeof body.paymentAmount === 'string' && body.paymentAmount.trim()
+                    ? body.paymentAmount.trim()
+                    : null,
+              }
+            : {}),
+          paymentLinkUrl: validatedPaymentLink,
+          ...(typeof body.paymentWebhookSecret === 'string' && body.paymentWebhookSecret.trim()
+            ? { paymentWebhookSecret: body.paymentWebhookSecret.trim() }
+            : {}),
+          ...(body.feedbackEnabled !== undefined
+            ? { feedbackEnabled: Boolean(body.feedbackEnabled) }
+            : {}),
+          ...(body.feedbackQuestions !== undefined
+            ? {
+                feedbackQuestionsJson: JSON.stringify(
+                  sanitizeFeedbackQuestionsInput(body.feedbackQuestions),
+                ),
+              }
+            : {}),
           reminderEnabled: enableRem,
           reminderScheduleType: remType,
           reminderSendAt: computedReminderAt,
@@ -1411,6 +1537,21 @@ export function createApiRouter(): Router {
         .where(eq(events.id, eventId))
         .returning();
 
+      // Keep default Session 1 synced if it is the only non-live session
+      const existingSessions = await db
+        .select()
+        .from(attendanceSessions)
+        .where(eq(attendanceSessions.eventId, eventId));
+      if (existingSessions.length === 1 && !existingSessions[0].isRaisedLive) {
+        await db
+          .update(attendanceSessions)
+          .set({
+            opensAt: schedule.attendanceOpenAt,
+            closesAt: schedule.attendanceCloseAt,
+          })
+          .where(eq(attendanceSessions.id, existingSessions[0].id));
+      }
+
       await logAudit(
         { id: req.authUser!.id, email: req.authUser!.email },
         'EVENT_UPDATED',
@@ -1419,7 +1560,7 @@ export function createApiRouter(): Router {
         `Updated event "${updated.title}" (radius ${updated.radiusMeters}m).`,
       );
 
-      res.json({ event: updated });
+      res.json({ event: serializeEventBase(updated) });
     } catch (error) {
       console.error('Update event failed:', error);
       res.status(500).json({ error: 'Failed to update event.' });
@@ -1507,8 +1648,37 @@ export function createApiRouter(): Router {
         .orderBy(desc(attendanceModifications.createdAt))
         .limit(50);
 
-      const windowState = getAttendanceWindowState(ev);
-      const recordByStudent = new Map(records.map((r) => [r.eligibleStudentId, r]));
+      const sessions = await ensureEventSessions(ev);
+      const registrations = await db
+        .select()
+        .from(eventRegistrations)
+        .where(eq(eventRegistrations.eventId, eventId))
+        .orderBy(desc(eventRegistrations.updatedAt));
+      const feedbackRows = await db
+        .select()
+        .from(eventFeedback)
+        .where(eq(eventFeedback.eventId, eventId))
+        .orderBy(desc(eventFeedback.submittedAt));
+      const certificateRows = await db
+        .select()
+        .from(eventCertificates)
+        .where(eq(eventCertificates.eventId, eventId))
+        .orderBy(desc(eventCertificates.issuedAt));
+
+      const windowState = resolveEventWindowWithSessions(ev, sessions);
+      const eventLifecycleState = getEventLifecycleState(ev);
+
+      const recordsByStudent = new Map<number, Array<typeof attendanceRecords.$inferSelect>>();
+      const presentCountBySession = new Map<number, number>();
+      for (const r of records) {
+        const arr = recordsByStudent.get(r.eligibleStudentId) || [];
+        arr.push(r);
+        recordsByStudent.set(r.eligibleStudentId, arr);
+        if (r.status === 'PRESENT' && r.sessionId) {
+          presentCountBySession.set(r.sessionId, (presentCountBySession.get(r.sessionId) || 0) + 1);
+        }
+      }
+
       const responseByStudent = new Map(responses.map((r) => [r.eligibleStudentId, r]));
       const emailCountByStudent = new Map<number, number>();
       for (const l of logs) {
@@ -1524,12 +1694,13 @@ export function createApiRouter(): Router {
       const absentStudents: Array<Record<string, unknown>> = [];
 
       for (const st of eligible) {
-        const rec = recordByStudent.get(st.id);
-        const isPresent = rec?.status === 'PRESENT';
+        const stRecords = (recordsByStudent.get(st.id) || []).filter((r) => r.status === 'PRESENT');
+        const primaryRec = stRecords[stRecords.length - 1];
+        const isPresent = stRecords.length > 0;
         const effectiveStatus = resolveStudentAttendanceStatus(isPresent, windowState);
         const resp = responseByStudent.get(st.id);
 
-        if (effectiveStatus === 'PRESENT' && rec) {
+        if (effectiveStatus === 'PRESENT' && primaryRec) {
           presentStudents.push({
             eligibleStudentId: st.id,
             studentName: st.studentName,
@@ -1540,14 +1711,17 @@ export function createApiRouter(): Router {
             section: st.section,
             source: st.source,
             status: 'PRESENT',
-            markedAt: rec.markedAt,
-            studentLatitude: rec.studentLatitude,
-            studentLongitude: rec.studentLongitude,
-            distanceMeters: rec.distanceMeters,
-            accuracyMeters: rec.accuracyMeters,
-            locationVerified: rec.locationVerified,
-            verificationNote: rec.verificationNote,
-            spoofRiskFlag: rec.spoofRiskFlag,
+            markedAt: primaryRec.markedAt,
+            studentLatitude: primaryRec.studentLatitude,
+            studentLongitude: primaryRec.studentLongitude,
+            distanceMeters: primaryRec.distanceMeters,
+            accuracyMeters: primaryRec.accuracyMeters,
+            locationVerified: primaryRec.locationVerified,
+            verificationNote: primaryRec.verificationNote,
+            spoofRiskFlag: primaryRec.spoofRiskFlag,
+            attendedSessionCount: stRecords.length,
+            totalSessionCount: sessions.length,
+            sessionIds: stRecords.map((r) => r.sessionId).filter((id): id is number => id != null),
           });
         } else {
           absentStudents.push({
@@ -1567,14 +1741,62 @@ export function createApiRouter(): Router {
       }
 
       const stats = computeEventStats(eligible.length, presentStudents.length, windowState);
+      const avgRating =
+        feedbackRows.length > 0
+          ? Math.round(
+              (feedbackRows.reduce((acc, f) => acc + f.overallRating, 0) / feedbackRows.length) *
+                10,
+            ) / 10
+          : 0;
 
       res.json({
-        event: ev,
+        event: serializeEventBase(ev, { includeTemplateData: true }),
         windowState,
+        eventLifecycleState,
         stats,
+        sessions: sessions.map((s) => ({
+          id: s.id,
+          eventId: s.eventId,
+          label: s.label,
+          opensAt: s.opensAt.toISOString(),
+          closesAt: s.closesAt.toISOString(),
+          isRaisedLive: s.isRaisedLive,
+          windowState: serializeWindowForSession(s),
+          presentCount:
+            sessions.length === 1 && !presentCountBySession.has(s.id)
+              ? presentStudents.length
+              : presentCountBySession.get(s.id) || 0,
+          createdAt: s.createdAt.toISOString(),
+        })),
         presentStudents,
         absentStudents,
-        eligibleStudents: eligible,
+        eligibleStudents: eligible.map((st) => ({
+          ...st,
+          customResponses: parseCustomResponseJson(st.customResponsesJson),
+        })),
+        registrations: registrations.map((r) => ({
+          ...r,
+          customResponses: parseCustomResponseJson(r.customResponsesJson),
+          paymentLinkOpenedAt: r.paymentLinkOpenedAt ? r.paymentLinkOpenedAt.toISOString() : null,
+          paymentSubmittedAt: r.paymentSubmittedAt ? r.paymentSubmittedAt.toISOString() : null,
+          verifiedAt: r.verifiedAt ? r.verifiedAt.toISOString() : null,
+          createdAt: r.createdAt.toISOString(),
+          updatedAt: r.updatedAt.toISOString(),
+        })),
+        feedbackEntries: feedbackRows.map((f) => ({
+          ...f,
+          answers: safeParseStringRecord(f.answersJson),
+          submittedAt: f.submittedAt.toISOString(),
+        })),
+        feedbackSummary: {
+          count: feedbackRows.length,
+          averageRating: avgRating,
+        },
+        certificates: certificateRows.map((c) => ({
+          ...c,
+          issuedAt: c.issuedAt.toISOString(),
+          emailedAt: c.emailedAt ? c.emailedAt.toISOString() : null,
+        })),
         recentAttempts: attempts,
         attendanceModifications: modifications,
         emailLogs: logs,
@@ -1787,11 +2009,7 @@ export function createApiRouter(): Router {
 
         let importedCount = 0;
         if (toInsert.length > 0) {
-          const matchingUsers = await db
-            .select({ id: users.id, email: users.email })
-            .from(users)
-            .where(inArray(users.email, toInsert.map((s) => s.email)));
-          const userIdByEmail = new Map(matchingUsers.map((u) => [u.email.toLowerCase(), u.id]));
+          const userIdByEmail = await ensureUnclaimedUsersForRoster(toInsert);
 
           const inserted = await db
             .insert(eventEligibleStudents)
@@ -1876,17 +2094,22 @@ export function createApiRouter(): Router {
           return;
         }
 
-        const matchingUser = await db
-          .select({ id: users.id })
-          .from(users)
-          .where(eq(users.email, normalizedEmail))
-          .limit(1);
+        const provisioned = await ensureUnclaimedUsersForRoster([
+          {
+            email: normalizedEmail,
+            studentName: trimmedName,
+            registerNumber,
+            department,
+            year,
+            section,
+          },
+        ]);
 
         const [created] = await db
           .insert(eventEligibleStudents)
           .values({
             eventId,
-            userId: matchingUser[0]?.id ?? null,
+            userId: provisioned.get(normalizedEmail) ?? null,
             studentName: trimmedName,
             email: normalizedEmail,
             registerNumber: registerNumber?.trim() || null,
@@ -2076,18 +2299,35 @@ export function createApiRouter(): Router {
           .where(eq(eventEligibleStudents.eventId, eventId))
           .orderBy(eventEligibleStudents.studentName);
 
+        const sessions = await ensureEventSessions(ev);
         const records = await db
           .select()
           .from(attendanceRecords)
           .where(eq(attendanceRecords.eventId, eventId));
+        const feedbackRows = await db
+          .select()
+          .from(eventFeedback)
+          .where(eq(eventFeedback.eventId, eventId))
+          .orderBy(desc(eventFeedback.submittedAt));
+        const registrationRows = await db
+          .select()
+          .from(eventRegistrations)
+          .where(eq(eventRegistrations.eventId, eventId))
+          .orderBy(desc(eventRegistrations.updatedAt));
 
-        const recordByStudent = new Map(records.map((r) => [r.eligibleStudentId, r]));
-        const windowState = getAttendanceWindowState(ev);
+        const recordsByStudent = new Map<number, Array<typeof attendanceRecords.$inferSelect>>();
+        for (const r of records) {
+          const list = recordsByStudent.get(r.eligibleStudentId) || [];
+          list.push(r);
+          recordsByStudent.set(r.eligibleStudentId, list);
+        }
+        const windowState = resolveEventWindowWithSessions(ev, sessions);
 
         let presentCount = 0;
         const rows = eligible.map((st) => {
-          const rec = recordByStudent.get(st.id);
-          const isPresent = rec?.status === 'PRESENT';
+          const stPresent = (recordsByStudent.get(st.id) || []).filter((r) => r.status === 'PRESENT');
+          const rec = stPresent[stPresent.length - 1];
+          const isPresent = stPresent.length > 0;
           if (isPresent) presentCount++;
           const status = resolveStudentAttendanceStatus(isPresent, windowState);
 
@@ -2103,11 +2343,31 @@ export function createApiRouter(): Router {
             distanceMeters: isPresent && rec ? rec.distanceMeters : null,
             locationVerified: Boolean(isPresent && rec?.locationVerified),
             verificationNote: isPresent && rec ? rec.verificationNote : null,
+            roundsSummary: sessions.length > 1 ? `${stPresent.length} / ${sessions.length}` : undefined,
+            paymentStatus: ev.paymentRequired ? st.paymentStatus : undefined,
+            paymentReference: ev.paymentRequired ? st.paymentReference : undefined,
+            customResponses: parseCustomResponseJson(st.customResponsesJson),
           };
         });
 
         const stats = computeEventStats(eligible.length, presentCount, windowState);
-        const workbookBuffer = await generateEventAttendanceWorkbook(ev, rows, stats);
+        const workbookBuffer = await generateEventAttendanceWorkbook(
+          {
+            ...ev,
+            customQuestions: safeParseCustomQuestions(ev.customQuestionsJson),
+            feedbackEntries: feedbackRows,
+            registrations: registrationRows.map((r) => ({
+              studentName: r.studentName,
+              email: r.email,
+              paymentStatus: r.paymentStatus,
+              paymentTransactionId: r.paymentTransactionId,
+              status: r.status,
+              submittedAt: r.paymentSubmittedAt,
+            })),
+          },
+          rows,
+          stats,
+        );
         const filename = buildAttendanceExcelFilename(ev.title, ev.eventDate);
 
         await logAudit(
@@ -2369,7 +2629,11 @@ export function createApiRouter(): Router {
           return;
         }
 
-        const { status, reason } = req.body as { status?: string; reason?: string };
+        const { status, reason, sessionId } = req.body as {
+          status?: string;
+          reason?: string;
+          sessionId?: number;
+        };
         const trimmedReason = (reason || '').trim();
         if (status !== 'PRESENT' && status !== 'ABSENT') {
           res.status(400).json({ error: 'Target status must be PRESENT or ABSENT.' });
@@ -2404,7 +2668,13 @@ export function createApiRouter(): Router {
           return;
         }
 
-        const [existingRec] = await db
+        const sessions = await ensureEventSessions(ev);
+        const targetSession =
+          (sessionId ? sessions.find((s) => s.id === Number(sessionId)) : null) ||
+          sessions.find((s) => serializeWindowForSession(s) === 'OPEN') ||
+          sessions[0];
+
+        const existingStudentRecords = await db
           .select()
           .from(attendanceRecords)
           .where(
@@ -2412,54 +2682,60 @@ export function createApiRouter(): Router {
               eq(attendanceRecords.eventId, eventId),
               eq(attendanceRecords.eligibleStudentId, enrollment.id),
             ),
-          )
-          .limit(1);
+          );
 
-        const windowState = getAttendanceWindowState(ev);
-        const previousStatus = resolveStudentAttendanceStatus(
-          existingRec?.status === 'PRESENT',
-          windowState,
+        const existingForTargetSession = existingStudentRecords.find(
+          (r) => !targetSession || r.sessionId === targetSession.id || r.sessionId === null,
         );
+        const anyPresent = existingStudentRecords.some((r) => r.status === 'PRESENT');
 
-        let recordId: number | null = existingRec?.id ?? null;
+        const windowState = resolveEventWindowWithSessions(ev, sessions);
+        const previousStatus = resolveStudentAttendanceStatus(anyPresent, windowState);
+
+        let recordId: number | null = existingForTargetSession?.id ?? null;
 
         if (status === 'PRESENT') {
-          if (existingRec) {
+          if (existingForTargetSession) {
             const [updatedRec] = await db
               .update(attendanceRecords)
               .set({
                 status: 'PRESENT',
-                verificationNote: `Admin manual override: ${trimmedReason}`,
+                sessionId: targetSession?.id ?? existingForTargetSession.sessionId,
+                verificationNote: `Admin manual override (${targetSession?.label || 'Session 1'}): ${trimmedReason}`,
               })
-              .where(eq(attendanceRecords.id, existingRec.id))
+              .where(eq(attendanceRecords.id, existingForTargetSession.id))
               .returning();
-            recordId = updatedRec?.id ?? existingRec.id;
+            recordId = updatedRec?.id ?? existingForTargetSession.id;
           } else {
             const [insertedRec] = await db
               .insert(attendanceRecords)
               .values({
                 eventId,
+                sessionId: targetSession?.id ?? null,
                 eligibleStudentId: enrollment.id,
                 userId: enrollment.userId,
                 status: 'PRESENT',
                 markedAt: new Date(),
                 locationVerified: false,
-                verificationNote: `Admin manual override: ${trimmedReason}`,
+                verificationNote: `Admin manual override (${targetSession?.label || 'Session 1'}): ${trimmedReason}`,
                 spoofRiskFlag: 'LOW',
               })
               .returning();
             recordId = insertedRec?.id ?? null;
           }
-        } else if (existingRec) {
-          const [updatedRec] = await db
+        } else if (existingStudentRecords.length > 0) {
+          await db
             .update(attendanceRecords)
             .set({
               status: 'ABSENT',
               verificationNote: `Admin manual override to ABSENT: ${trimmedReason}`,
             })
-            .where(eq(attendanceRecords.id, existingRec.id))
-            .returning();
-          recordId = updatedRec?.id ?? existingRec.id;
+            .where(
+              and(
+                eq(attendanceRecords.eventId, eventId),
+                eq(attendanceRecords.eligibleStudentId, enrollment.id),
+              ),
+            );
         }
 
         await db.insert(attendanceModifications).values({
@@ -2567,10 +2843,27 @@ export function createApiRouter(): Router {
       const studentEmail = req.authUser!.email.toLowerCase();
 
       const allEvents = await db.select().from(events).orderBy(desc(events.attendanceOpenAt));
+      const allSessions = await db
+        .select()
+        .from(attendanceSessions)
+        .orderBy(asc(attendanceSessions.opensAt), asc(attendanceSessions.id));
+      const sessionsByEventId = new Map<number, Array<typeof attendanceSessions.$inferSelect>>();
+      for (const s of allSessions) {
+        const list = sessionsByEventId.get(s.eventId) || [];
+        list.push(s);
+        sessionsByEventId.set(s.eventId, list);
+      }
+
       const myEligibleRows = await db
         .select()
         .from(eventEligibleStudents)
         .where(eq(eventEligibleStudents.email, studentEmail));
+
+      const myRegistrations = await db
+        .select()
+        .from(eventRegistrations)
+        .where(eq(eventRegistrations.email, studentEmail));
+      const registrationByEventId = new Map(myRegistrations.map((r) => [r.eventId, r]));
 
       const eligibleByEventId = new Map(myEligibleRows.map((r) => [r.eventId, r]));
       const eligibleIds = myEligibleRows.map((r) => r.id);
@@ -2582,7 +2875,12 @@ export function createApiRouter(): Router {
               .from(attendanceRecords)
               .where(inArray(attendanceRecords.eligibleStudentId, eligibleIds))
           : [];
-      const attendanceByEventId = new Map(myAttendance.map((a) => [a.eventId, a]));
+      const attendanceListByEventId = new Map<number, Array<typeof attendanceRecords.$inferSelect>>();
+      for (const rec of myAttendance) {
+        const list = attendanceListByEventId.get(rec.eventId) || [];
+        list.push(rec);
+        attendanceListByEventId.set(rec.eventId, list);
+      }
 
       const myResponses =
         eligibleIds.length > 0
@@ -2592,6 +2890,24 @@ export function createApiRouter(): Router {
               .where(inArray(absenteeResponses.eligibleStudentId, eligibleIds))
           : [];
       const responseByEventId = new Map(myResponses.map((r) => [r.eventId, r]));
+
+      const myFeedbackRows =
+        eligibleIds.length > 0
+          ? await db
+              .select()
+              .from(eventFeedback)
+              .where(inArray(eventFeedback.eligibleStudentId, eligibleIds))
+          : [];
+      const feedbackByEventId = new Map(myFeedbackRows.map((f) => [f.eventId, f]));
+
+      const myCertRows =
+        eligibleIds.length > 0
+          ? await db
+              .select()
+              .from(eventCertificates)
+              .where(inArray(eventCertificates.eligibleStudentId, eligibleIds))
+          : [];
+      const certByEventId = new Map(myCertRows.map((c) => [c.eventId, c]));
 
       const myEmails = await db
         .select()
@@ -2605,7 +2921,22 @@ export function createApiRouter(): Router {
       const discoverableEvents: Array<Record<string, unknown>> = [];
 
       for (const ev of allEvents) {
-        const windowState = getAttendanceWindowState({
+        const evSessions = sessionsByEventId.get(ev.id) || [];
+        const fallbackSession = {
+          id: 0,
+          eventId: ev.id,
+          label: 'Session 1',
+          opensAt: ev.attendanceOpenAt,
+          closesAt: ev.attendanceCloseAt,
+          isRaisedLive: false,
+          createdByUserId: ev.createdByUserId,
+          createdAt: ev.createdAt,
+        };
+        const effectiveSessions = evSessions.length > 0 ? evSessions : [fallbackSession];
+        const windowState = resolveEventWindowWithSessions(ev, effectiveSessions);
+        const eventLifecycleState = getEventLifecycleState({
+          eventStartAt: ev.eventStartAt,
+          eventEndAt: ev.eventEndAt,
           attendanceOpenAt: ev.attendanceOpenAt,
           attendanceCloseAt: ev.attendanceCloseAt,
           now,
@@ -2613,29 +2944,146 @@ export function createApiRouter(): Router {
         const enrollment = eligibleByEventId.get(ev.id);
 
         if (enrollment) {
-          const record = attendanceByEventId.get(ev.id) || null;
-          const isPresent = record?.status === 'PRESENT';
+          const eventRecords = (attendanceListByEventId.get(ev.id) || []).filter(
+            (r) => r.status === 'PRESENT',
+          );
+          const recordBySessionId = new Map(
+            eventRecords
+              .filter((r) => r.sessionId != null)
+              .map((r) => [r.sessionId as number, r]),
+          );
+          const legacyRecord = eventRecords.find((r) => r.sessionId == null) || eventRecords[0];
+          const primaryRecord = eventRecords[eventRecords.length - 1] || null;
+          const isPresent = eventRecords.length > 0;
           const effectiveStatus = resolveStudentAttendanceStatus(isPresent, windowState);
           const response = responseByEventId.get(ev.id) || null;
+          const fb = feedbackByEventId.get(ev.id) || null;
+          const cert = certByEventId.get(ev.id) || null;
+
+          const studentSessions = effectiveSessions.map((sess) => {
+            const matched =
+              recordBySessionId.get(sess.id) ||
+              (effectiveSessions.length === 1 ? legacyRecord : undefined);
+            return {
+              id: sess.id,
+              eventId: ev.id,
+              label: sess.label,
+              opensAt: sess.opensAt.toISOString(),
+              closesAt: sess.closesAt.toISOString(),
+              isRaisedLive: sess.isRaisedLive,
+              windowState: getAttendanceWindowState({
+                attendanceOpenAt: sess.opensAt,
+                attendanceCloseAt: sess.closesAt,
+                now,
+              }),
+              createdAt: sess.createdAt.toISOString(),
+              attended: Boolean(matched),
+              markedAt: matched ? matched.markedAt.toISOString() : null,
+              distanceMeters: matched ? matched.distanceMeters : null,
+            };
+          });
 
           eligibleEvents.push({
-            ...ev,
+            id: ev.id,
+            title: ev.title,
+            description: ev.description,
+            eventType: ev.eventType,
+            eventDate: ev.eventDate,
+            startTime: ev.startTime,
+            endTime: ev.endTime,
+            eventStartAt: (ev.eventStartAt ?? ev.attendanceOpenAt).toISOString(),
+            eventEndAt: (ev.eventEndAt ?? ev.attendanceCloseAt).toISOString(),
+            attendanceOpenAt: ev.attendanceOpenAt.toISOString(),
+            attendanceCloseAt: ev.attendanceCloseAt.toISOString(),
+            locationName: ev.locationName,
+            latitude: ev.latitude,
+            longitude: ev.longitude,
+            radiusMeters: ev.radiusMeters,
             windowState,
+            eventLifecycleState,
             eligibleStudentId: enrollment.id,
             enrollmentSource: enrollment.source,
+            customResponses: parseCustomResponseJson(enrollment.customResponsesJson),
+            paymentStatus: enrollment.paymentStatus,
+            paymentReference: enrollment.paymentReference,
             attendanceStatus: effectiveStatus,
-            attendanceRecord: record,
+            sessions: studentSessions,
+            attendedSessionsCount: studentSessions.filter((s) => s.attended).length,
+            totalSessionsCount: studentSessions.length,
+            attendanceRecord: primaryRecord,
             absenteeResponse: response,
+            feedbackEnabled: ev.feedbackEnabled !== false,
+            feedbackQuestions: safeParseFeedbackQuestions(ev.feedbackQuestionsJson),
+            submittedFeedback: fb
+              ? {
+                  ...fb,
+                  answers: safeParseStringRecord(fb.answersJson),
+                  submittedAt: fb.submittedAt.toISOString(),
+                }
+              : null,
+            // Enforce attended-only certificate visibility
+            certificateIssued:
+              effectiveStatus === 'PRESENT' && cert
+                ? {
+                    ...cert,
+                    issuedAt: cert.issuedAt.toISOString(),
+                    emailedAt: cert.emailedAt ? cert.emailedAt.toISOString() : null,
+                  }
+                : null,
+            hasCertificateTemplate: Boolean(ev.certificateTemplateDataUrl),
           });
         } else if (ev.registrationMode === 'open' || ev.registrationMode === 'both') {
-          const deadlinePassed =
-            ev.registrationDeadline != null && now.getTime() > ev.registrationDeadline.getTime();
-          if (windowState !== 'CLOSED') {
+          const myReg = registrationByEventId.get(ev.id) || null;
+          const regState = getRegistrationWindowState({
+            registrationOpenAt: ev.registrationOpenAt,
+            registrationDeadline: ev.registrationDeadline,
+            eventEndAt: ev.eventEndAt,
+            attendanceCloseAt: ev.attendanceCloseAt,
+            now,
+          });
+          if (eventLifecycleState !== 'COMPLETED' || myReg) {
             discoverableEvents.push({
-              ...ev,
+              id: ev.id,
+              title: ev.title,
+              description: ev.description,
+              eventType: ev.eventType,
+              eventDate: ev.eventDate,
+              startTime: ev.startTime,
+              endTime: ev.endTime,
+              eventStartAt: (ev.eventStartAt ?? ev.attendanceOpenAt).toISOString(),
+              eventEndAt: (ev.eventEndAt ?? ev.attendanceCloseAt).toISOString(),
+              attendanceOpenAt: ev.attendanceOpenAt.toISOString(),
+              attendanceCloseAt: ev.attendanceCloseAt.toISOString(),
+              locationName: ev.locationName,
+              radiusMeters: ev.radiusMeters,
+              registrationMode: ev.registrationMode,
+              registrationOpenAt: ev.registrationOpenAt ? ev.registrationOpenAt.toISOString() : null,
+              registrationDeadline: ev.registrationDeadline
+                ? ev.registrationDeadline.toISOString()
+                : null,
+              customQuestions: safeParseCustomQuestions(ev.customQuestionsJson),
+              paymentRequired: Boolean(ev.paymentRequired),
+              paymentAmount: ev.paymentAmount ?? null,
+              paymentLinkUrl: ev.paymentLinkUrl ?? null,
+              myRegistration: myReg
+                ? {
+                    ...myReg,
+                    customResponses: parseCustomResponseJson(myReg.customResponsesJson),
+                    paymentLinkOpenedAt: myReg.paymentLinkOpenedAt
+                      ? myReg.paymentLinkOpenedAt.toISOString()
+                      : null,
+                    paymentSubmittedAt: myReg.paymentSubmittedAt
+                      ? myReg.paymentSubmittedAt.toISOString()
+                      : null,
+                    verifiedAt: myReg.verifiedAt ? myReg.verifiedAt.toISOString() : null,
+                    createdAt: myReg.createdAt.toISOString(),
+                    updatedAt: myReg.updatedAt.toISOString(),
+                  }
+                : null,
               windowState,
-              registrationOpen: !deadlinePassed,
-              deadlinePassed,
+              registrationOpen: regState === 'OPEN' && eventLifecycleState !== 'COMPLETED',
+              registrationNotOpenYet: regState === 'NOT_OPEN_YET',
+              deadlinePassed: regState === 'CLOSED' || eventLifecycleState === 'COMPLETED',
             });
           }
         }
@@ -2683,23 +3131,30 @@ export function createApiRouter(): Router {
         }
 
         const now = new Date();
-        if (ev.registrationDeadline && now.getTime() > ev.registrationDeadline.getTime()) {
+        const regWindow = getRegistrationWindowState({
+          registrationOpenAt: ev.registrationOpenAt,
+          registrationDeadline: ev.registrationDeadline,
+          eventEndAt: ev.eventEndAt,
+          attendanceCloseAt: ev.attendanceCloseAt,
+          now,
+        });
+        if (regWindow === 'NOT_OPEN_YET' && ev.registrationOpenAt) {
+          res.status(400).json({
+            error: `Registration opens on ${ev.registrationOpenAt.toLocaleString()}.`,
+          });
+          return;
+        }
+        if (regWindow === 'CLOSED') {
           res.status(400).json({ error: 'The registration deadline for this event has passed.' });
           return;
         }
-        if (
-          getAttendanceWindowState({
-            attendanceOpenAt: ev.attendanceOpenAt,
-            attendanceCloseAt: ev.attendanceCloseAt,
-            now,
-          }) === 'CLOSED'
-        ) {
+        if (getEventLifecycleState({ ...ev, now }) === 'COMPLETED') {
           res.status(400).json({ error: 'This event has already ended.' });
           return;
         }
 
         const studentEmail = req.authUser!.email.toLowerCase();
-        const existing = await db
+        const existingEligible = await db
           .select({ id: eventEligibleStudents.id })
           .from(eventEligibleStudents)
           .where(
@@ -2710,10 +3165,109 @@ export function createApiRouter(): Router {
           )
           .limit(1);
 
-        if (existing[0]) {
+        if (existingEligible[0]) {
           res.status(409).json({ error: 'You are already registered for this event.' });
           return;
         }
+
+        const customFields = safeParseCustomQuestions(ev.customQuestionsJson);
+        const body = (req.body || {}) as {
+          customResponses?: Record<string, string>;
+          paymentTransactionId?: string;
+          paymentNote?: string;
+        };
+        const validation = validateCustomResponses(customFields, body.customResponses);
+        if (validation.ok === false) {
+          res.status(400).json({ error: validation.error });
+          return;
+        }
+
+        const customResponsesJson = JSON.stringify(validation.responses);
+
+        if (ev.paymentRequired) {
+          const txId = (body.paymentTransactionId || '').trim();
+          if (txId.length < 4) {
+            res.status(400).json({
+              error:
+                'Payment verification is required for this event. Complete the payment link and submit your Transaction / UTR ID (at least 4 characters).',
+            });
+            return;
+          }
+          const paymentNote = typeof body.paymentNote === 'string' ? body.paymentNote.trim().slice(0, 500) : null;
+
+          const [pendingReg] = await db
+            .insert(eventRegistrations)
+            .values({
+              eventId,
+              userId: req.authUser!.id,
+              studentName: req.authUser!.name,
+              email: studentEmail,
+              registerNumber: req.authUser!.registerNumber,
+              department: req.authUser!.department,
+              year: req.authUser!.year,
+              section: req.authUser!.section,
+              customResponsesJson,
+              paymentStatus: 'PENDING_VERIFICATION',
+              paymentTransactionId: txId.slice(0, 120),
+              paymentNote,
+              paymentSubmittedAt: now,
+              status: 'PENDING_PAYMENT_VERIFICATION',
+              updatedAt: now,
+            })
+            .onConflictDoUpdate({
+              target: [eventRegistrations.eventId, eventRegistrations.email],
+              set: {
+                userId: req.authUser!.id,
+                studentName: req.authUser!.name,
+                registerNumber: req.authUser!.registerNumber,
+                department: req.authUser!.department,
+                year: req.authUser!.year,
+                section: req.authUser!.section,
+                customResponsesJson,
+                paymentStatus: 'PENDING_VERIFICATION',
+                paymentTransactionId: txId.slice(0, 120),
+                paymentNote,
+                paymentSubmittedAt: now,
+                status: 'PENDING_PAYMENT_VERIFICATION',
+                adminRemarks: null,
+                updatedAt: now,
+              },
+            })
+            .returning();
+
+          res.status(202).json({
+            pendingVerification: true,
+            registration: pendingReg,
+            message:
+              'Payment proof submitted. Your registration will be confirmed automatically once the administrator verifies payment success.',
+          });
+          return;
+        }
+
+        await db
+          .insert(eventRegistrations)
+          .values({
+            eventId,
+            userId: req.authUser!.id,
+            studentName: req.authUser!.name,
+            email: studentEmail,
+            registerNumber: req.authUser!.registerNumber,
+            department: req.authUser!.department,
+            year: req.authUser!.year,
+            section: req.authUser!.section,
+            customResponsesJson,
+            paymentStatus: 'NOT_REQUIRED',
+            status: 'REGISTERED',
+            updatedAt: now,
+          })
+          .onConflictDoUpdate({
+            target: [eventRegistrations.eventId, eventRegistrations.email],
+            set: {
+              customResponsesJson,
+              status: 'REGISTERED',
+              updatedAt: now,
+            },
+          });
 
         const [created] = await db
           .insert(eventEligibleStudents)
@@ -2727,6 +3281,8 @@ export function createApiRouter(): Router {
             year: req.authUser!.year,
             section: req.authUser!.section,
             source: 'self_registration',
+            customResponsesJson,
+            paymentStatus: 'NOT_REQUIRED',
           })
           .returning();
 
@@ -2738,7 +3294,7 @@ export function createApiRouter(): Router {
     },
   );
 
-  // Strict server-side geofenced attendance marking endpoint
+  // Strict server-side geofenced attendance marking endpoint (supports multi-session rounds)
   router.post(
     '/student/events/:id/attendance',
     requireAuth,
@@ -2767,13 +3323,15 @@ export function createApiRouter(): Router {
         const ipAddress = getClientIp(req);
         const userAgent = String(req.headers['user-agent'] || '').slice(0, 250);
 
-        const rawLat = Number((req.body as Record<string, unknown>).latitude);
-        const rawLng = Number((req.body as Record<string, unknown>).longitude);
+        const body = req.body as Record<string, unknown>;
+        const rawLat = Number(body.latitude);
+        const rawLng = Number(body.longitude);
         const rawAcc =
-          (req.body as Record<string, unknown>).accuracyMeters !== undefined &&
-          (req.body as Record<string, unknown>).accuracyMeters !== null
-            ? Number((req.body as Record<string, unknown>).accuracyMeters)
+          body.accuracyMeters !== undefined && body.accuracyMeters !== null
+            ? Number(body.accuracyMeters)
             : null;
+        const requestedSessionId =
+          body.sessionId !== undefined && body.sessionId !== null ? Number(body.sessionId) : null;
 
         // 1. Validate event eligibility
         const [enrollment] = await db
@@ -2807,18 +3365,49 @@ export function createApiRouter(): Router {
           return;
         }
 
-        // 2. Validate event attendance time window
+        // 2. Resolve target attendance round / time window
         const now = new Date();
-        const windowState = getAttendanceWindowState({
-          attendanceOpenAt: ev.attendanceOpenAt,
-          attendanceCloseAt: ev.attendanceCloseAt,
-          now,
-        });
+        const sessions = await ensureEventSessions(ev);
+        let targetSession = requestedSessionId
+          ? sessions.find((s) => s.id === requestedSessionId)
+          : undefined;
+
+        if (requestedSessionId && !targetSession) {
+          res.status(404).json({ error: 'Selected attendance round not found for this event.' });
+          return;
+        }
+
+        if (!targetSession) {
+          const openSessions = sessions.filter(
+            (s) =>
+              getAttendanceWindowState({
+                attendanceOpenAt: s.opensAt,
+                attendanceCloseAt: s.closesAt,
+                now,
+              }) === 'OPEN',
+          );
+          targetSession = openSessions[openSessions.length - 1] ?? sessions[sessions.length - 1];
+        }
+
+        const windowState = targetSession
+          ? getAttendanceWindowState({
+              attendanceOpenAt: targetSession.opensAt,
+              attendanceCloseAt: targetSession.closesAt,
+              now,
+            })
+          : getAttendanceWindowState({
+              attendanceOpenAt: ev.attendanceOpenAt,
+              attendanceCloseAt: ev.attendanceCloseAt,
+              now,
+            });
+
         if (windowState !== 'OPEN') {
+          const overallState = resolveEventWindowWithSessions(ev, sessions);
+          const openTime = targetSession?.opensAt ?? ev.attendanceOpenAt;
           const reason =
-            windowState === 'UPCOMING'
-              ? `Attendance window has not opened yet. It opens at ${ev.attendanceOpenAt.toLocaleString()}.`
-              : 'Attendance window for this event has already closed.';
+            overallState === 'UPCOMING' || windowState === 'UPCOMING'
+              ? `Attendance window has not opened yet. It opens at ${openTime.toLocaleString()}.`
+              : 'Attendance window for this round has already closed.';
           await db.insert(attendanceAttempts).values({
             eventId,
             userId: req.authUser!.id,
@@ -2834,7 +3423,7 @@ export function createApiRouter(): Router {
           return;
         }
 
-        // 3. Prevent duplicate attendance submission
+        // 3. Prevent duplicate attendance submission for this session round
         const [existingRecord] = await db
           .select()
           .from(attendanceRecords)
@@ -2842,6 +3431,7 @@ export function createApiRouter(): Router {
             and(
               eq(attendanceRecords.eventId, eventId),
               eq(attendanceRecords.eligibleStudentId, enrollment.id),
+              ...(targetSession ? [eq(attendanceRecords.sessionId, targetSession.id)] : []),
             ),
           )
           .limit(1);
@@ -2855,11 +3445,11 @@ export function createApiRouter(): Router {
             longitude: Number.isFinite(rawLng) ? rawLng : null,
             accuracyMeters: rawAcc,
             outcome: 'REJECTED_DUPLICATE',
-            reason: 'Attendance already marked for this event.',
+            reason: `Attendance already marked for ${targetSession?.label || 'this event'}.`,
             ipAddress,
           });
           res.status(409).json({
-            error: 'Your attendance has already been recorded as PRESENT for this event.',
+            error: `Your attendance has already been recorded as PRESENT for ${targetSession?.label || 'this event'}.`,
             code: 'DUPLICATE_ATTENDANCE',
           });
           return;
@@ -2921,6 +3511,7 @@ export function createApiRouter(): Router {
           .insert(attendanceRecords)
           .values({
             eventId,
+            sessionId: targetSession?.id ?? null,
             eligibleStudentId: enrollment.id,
             userId: req.authUser!.id,
             status: 'PRESENT',
@@ -2930,7 +3521,7 @@ export function createApiRouter(): Router {
             accuracyMeters: rawAcc,
             distanceMeters: validation.distanceMeters,
             locationVerified: true,
-            verificationNote: validation.verificationNote,
+            verificationNote: `${targetSession?.label || 'Session 1'}: ${validation.verificationNote}`,
             spoofRiskFlag: validation.spoofRiskFlag,
             ipAddress,
             userAgent,
@@ -2946,13 +3537,14 @@ export function createApiRouter(): Router {
           previousStatus: 'PENDING',
           newStatus: 'PRESENT',
           changeSource: 'STUDENT_GEOFENCE_CHECKIN',
-          reason: validation.verificationNote,
+          reason: `${targetSession?.label || 'Session 1'}: ${validation.verificationNote}`,
         });
 
         res.status(201).json({
           record: saved,
+          sessionId: targetSession?.id ?? null,
           distanceMeters: validation.distanceMeters,
-          message: `Attendance marked PRESENT (${Math.round(validation.distanceMeters)}m from ${ev.locationName}).`,
+          message: `Attendance marked PRESENT for ${targetSession?.label || 'this session'} (${Math.round(validation.distanceMeters)}m from ${ev.locationName}).`,
         });
       } catch (error) {
         console.error('Mark attendance failed:', error);

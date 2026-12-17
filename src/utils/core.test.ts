@@ -6,7 +6,14 @@ import {
   buildAttendanceExcelFilename,
   computeEventStats,
   getAttendanceWindowState,
+  getEventLifecycleState,
+  getRegistrationWindowState,
+  normalizeCertificateLayout,
+  resolveMultiSessionWindowState,
   resolveStudentAttendanceStatus,
+  safeParseCertificateLayout,
+  safeParseCustomQuestions,
+  safeParseFeedbackQuestions,
 } from './attendance';
 import {
   buildSafeGoogleSheetsCsvUrl,
@@ -33,6 +40,11 @@ import {
   hasPersistentEncryptionKey,
   maskEmailAddress,
 } from '../server/crypto';
+import {
+  buildCertificateNumber,
+  generateCertificatePdfBuffer,
+  parseCertificateTemplateDataUrl,
+} from '../server/certificates';
 
 test('Haversine distance calculates near-zero for identical coordinates and accurate offset', () => {
   const lab = { latitude: 13.0827, longitude: 80.2707 };
@@ -361,4 +373,222 @@ test('Cookie parser decodes session tokens safely', () => {
   assert.equal(parsed['theme'], 'light');
   assert.equal(parsed['cp_session'], 'cp.abc.123=');
   assert.equal(parsed['other'], 'val=2');
+});
+
+test('Multi-day lifecycle, registration window, and multi-session attendance state resolve accurately', () => {
+  const now = new Date('2026-12-18T10:00:00Z');
+
+  assert.equal(
+    getEventLifecycleState({
+      eventStartAt: '2026-12-19T09:00:00Z',
+      eventEndAt: '2026-12-20T18:00:00Z',
+      attendanceOpenAt: '2026-12-19T09:00:00Z',
+      attendanceCloseAt: '2026-12-19T11:00:00Z',
+      now,
+    }),
+    'UPCOMING',
+  );
+  assert.equal(
+    getEventLifecycleState({
+      eventStartAt: '2026-12-17T09:00:00Z',
+      eventEndAt: '2026-12-19T18:00:00Z',
+      attendanceOpenAt: '2026-12-17T09:00:00Z',
+      attendanceCloseAt: '2026-12-17T11:00:00Z',
+      now,
+    }),
+    'ONGOING',
+  );
+  assert.equal(
+    getEventLifecycleState({
+      eventStartAt: '2026-12-15T09:00:00Z',
+      eventEndAt: '2026-12-17T18:00:00Z',
+      attendanceOpenAt: '2026-12-15T09:00:00Z',
+      attendanceCloseAt: '2026-12-15T11:00:00Z',
+      now,
+    }),
+    'COMPLETED',
+  );
+
+  assert.equal(
+    getRegistrationWindowState({
+      registrationOpenAt: '2026-12-19T09:00:00Z',
+      registrationDeadline: '2026-12-20T09:00:00Z',
+      attendanceCloseAt: '2026-12-20T18:00:00Z',
+      now,
+    }),
+    'NOT_OPEN_YET',
+  );
+  assert.equal(
+    getRegistrationWindowState({
+      registrationOpenAt: '2026-12-17T09:00:00Z',
+      registrationDeadline: '2026-12-20T09:00:00Z',
+      attendanceCloseAt: '2026-12-20T18:00:00Z',
+      now,
+    }),
+    'OPEN',
+  );
+  assert.equal(
+    getRegistrationWindowState({
+      registrationOpenAt: '2026-12-16T09:00:00Z',
+      registrationDeadline: '2026-12-17T18:00:00Z',
+      attendanceCloseAt: '2026-12-20T18:00:00Z',
+      now,
+    }),
+    'CLOSED',
+  );
+
+  assert.equal(
+    resolveMultiSessionWindowState(
+      [
+        { opensAt: '2026-12-17T09:00:00Z', closesAt: '2026-12-17T11:00:00Z' },
+        { opensAt: '2026-12-18T09:30:00Z', closesAt: '2026-12-18T11:00:00Z' },
+      ],
+      {
+        attendanceOpenAt: '2026-12-17T09:00:00Z',
+        attendanceCloseAt: '2026-12-17T11:00:00Z',
+        now,
+      },
+    ),
+    'OPEN',
+  );
+
+  assert.equal(
+    resolveMultiSessionWindowState(
+      [
+        { opensAt: '2026-12-17T09:00:00Z', closesAt: '2026-12-17T11:00:00Z' },
+        { opensAt: '2026-12-18T15:00:00Z', closesAt: '2026-12-18T17:00:00Z' },
+      ],
+      {
+        attendanceOpenAt: '2026-12-17T09:00:00Z',
+        attendanceCloseAt: '2026-12-17T11:00:00Z',
+        now,
+      },
+    ),
+    'UPCOMING',
+  );
+});
+
+test('Certificate layout clamping, custom question parsing, and PNG->PDF generation work cleanly', async () => {
+  const clamped = normalizeCertificateLayout({
+    xPct: -10,
+    yPct: 120,
+    widthPct: 200,
+    fontSize: 999,
+    colorHex: 'invalid',
+    align: 'center',
+  });
+  assert.ok(clamped.xPct >= 0 && clamped.yPct <= 92);
+  assert.ok(clamped.widthPct <= 100 && clamped.fontSize <= 120);
+  assert.equal(clamped.colorHex, '#0F172A');
+
+  const parsedLayout = safeParseCertificateLayout('{"xPct":20,"yPct":45,"align":"left"}');
+  assert.equal(parsedLayout.xPct, 20);
+  assert.equal(parsedLayout.yPct, 45);
+  assert.equal(parsedLayout.align, 'left');
+
+  const customQ = safeParseCustomQuestions(
+    JSON.stringify([{ id: 'team', label: 'Team Name', type: 'text', required: true }]),
+  );
+  assert.equal(customQ.length, 1);
+  assert.equal(customQ[0].id, 'team');
+
+  const fbQ = safeParseFeedbackQuestions(
+    JSON.stringify([{ id: 'mentors', label: 'Mentor Support', type: 'text', required: false }]),
+  );
+  assert.equal(fbQ.length, 1);
+  assert.equal(fbQ[0].id, 'mentors');
+
+  // Minimal valid 1x1 PNG (68 bytes)
+  const pngDataUrl =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const parsedImg = parseCertificateTemplateDataUrl(pngDataUrl);
+  assert.equal(parsedImg.mime, 'image/png');
+  assert.ok(parsedImg.buffer.length >= 32);
+
+  const certNum = buildCertificateNumber(12, 34);
+  assert.match(certNum, /^CP-E12-S34-[A-F0-9]{6}$/);
+
+  const pdfBuffer = await generateCertificatePdfBuffer({
+    templateDataUrl: pngDataUrl,
+    recipientName: 'Aarav Nair',
+    certificateNumber: certNum,
+    layout: parsedLayout,
+  });
+  assert.equal(pdfBuffer.subarray(0, 5).toString('utf8'), '%PDF-');
+  assert.ok(pdfBuffer.length > 500);
+
+  assert.throws(() => parseCertificateTemplateDataUrl('data:image/png;base64,not-a-png'));
+});
+
+test('Enhanced hackathon Excel export includes custom responses, Registrations & Payments, and Feedback tabs', async () => {
+  const buf = await generateEventAttendanceWorkbook(
+    {
+      title: 'HackCampus 2026',
+      eventType: 'Hackathon',
+      eventDate: '2026-12-18',
+      startTime: '09:00',
+      endTime: '18:00',
+      locationName: 'Main Auditorium',
+      latitude: 13.0108,
+      longitude: 80.2354,
+      radiusMeters: 80,
+      customQuestions: [{ id: 'team', label: 'Team Name', type: 'text', required: true }],
+      feedbackEntries: [
+        {
+          studentName: 'Aarav Nair',
+          studentEmail: 'aarav@college.edu',
+          overallRating: 5,
+          comments: 'Well organized hackathon',
+          submittedAt: new Date('2026-12-18T19:00:00Z'),
+        },
+      ],
+      registrations: [
+        {
+          studentName: 'Aarav Nair',
+          email: 'aarav@college.edu',
+          status: 'REGISTERED',
+          paymentStatus: 'PAID',
+          paymentTransactionId: 'UTR123456',
+          submittedAt: new Date('2026-12-18T08:00:00Z'),
+        },
+      ],
+    },
+    [
+      {
+        studentName: 'Aarav Nair',
+        email: 'aarav@college.edu',
+        registerNumber: 'CS22B1001',
+        department: 'CSE',
+        status: 'PRESENT',
+        markedAt: new Date('2026-12-18T09:15:00Z'),
+        studentLatitude: 13.01,
+        studentLongitude: 80.23,
+        distanceMeters: 12,
+        locationVerified: true,
+        verificationNote: null,
+        roundsSummary: '2 / 2',
+        paymentStatus: 'PAID',
+        paymentReference: 'UTR123456',
+        customResponses: { team: 'ByteForce' },
+      },
+    ],
+    {
+      totalEligible: 1,
+      presentCount: 1,
+      absentCount: 0,
+      pendingCount: 0,
+      attendancePercentage: 100,
+    },
+  );
+
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(buf as unknown as ArrayBuffer);
+  assert.ok(wb.getWorksheet('Attendance Report'));
+  const paySheet = wb.getWorksheet('Registrations & Payments');
+  assert.ok(paySheet);
+  assert.equal(paySheet.getCell('E2').value, 'UTR123456');
+  const fbSheet = wb.getWorksheet('Feedback');
+  assert.ok(fbSheet);
+  assert.equal(fbSheet.getCell('C2').value, 5);
+  assert.equal(fbSheet.getCell('D2').value, 'Well organized hackathon');
 });

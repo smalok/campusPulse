@@ -220,11 +220,18 @@ async function ensureAbsenteeResponseRow(
   return referenceCode;
 }
 
+export interface EmailAttachment {
+  filename: string;
+  content: Buffer;
+  contentType: string;
+}
+
 async function dispatchSingleEmail(
   mailer: ResolvedMailer | null,
   to: string,
   subject: string,
   body: string,
+  attachments?: EmailAttachment[],
 ): Promise<{ status: 'SENT' | 'FAILED'; deliveryMode: 'SMTP' | 'INTERNAL_OUTBOX'; errorMessage: string | null }> {
   if (!mailer) {
     return {
@@ -240,12 +247,63 @@ async function dispatchSingleEmail(
       to,
       subject,
       text: body,
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
     });
     return { status: 'SENT', deliveryMode: 'SMTP', errorMessage: null };
   } catch (err) {
     const message = err instanceof Error ? err.message : 'SMTP delivery failed';
     return { status: 'FAILED', deliveryMode: 'SMTP', errorMessage: message };
   }
+}
+
+export async function sendCertificateEmail(input: {
+  eventId: number;
+  eligibleStudentId: number;
+  recipientName: string;
+  recipientEmail: string;
+  eventTitle: string;
+  certificateNumber: string;
+  pdfBuffer: Buffer;
+  appUrl: string;
+  createdByUserId: number | null;
+}): Promise<{ status: 'SENT' | 'FAILED'; deliveryMode: 'SMTP' | 'INTERNAL_OUTBOX'; errorMessage: string | null }> {
+  const mailer = await resolveMailer();
+  const safeSlug =
+    input.recipientName
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .slice(0, 40) || 'Participant';
+  const subject = `Certificate of Participation — ${input.eventTitle} (${input.certificateNumber})`;
+  const portalUrl = `${input.appUrl.replace(/\/+$/, '')}/student/events/${input.eventId}`;
+  const body = `Dear ${input.recipientName},\n\nThank you for attending "${input.eventTitle}". Your participation has been verified, and your official certificate (ID: ${input.certificateNumber}) is attached as a PDF.\n\nYou can also download it anytime inside your CampusPulse portal:\n${portalUrl}\n\nRegards,\nCollege Administration`;
+
+  const delivery = await dispatchSingleEmail(mailer, input.recipientEmail, subject, body, [
+    {
+      filename: `${safeSlug}_Certificate_${input.certificateNumber}.pdf`,
+      content: input.pdfBuffer,
+      contentType: 'application/pdf',
+    },
+  ]);
+
+  await db.insert(emailLogs).values({
+    eventId: input.eventId,
+    eligibleStudentId: input.eligibleStudentId,
+    recipientName: input.recipientName,
+    recipientEmail: input.recipientEmail,
+    emailType: 'CERTIFICATE',
+    subject,
+    body,
+    status: delivery.status,
+    deliveryMode: delivery.deliveryMode,
+    errorMessage: delivery.errorMessage,
+    batchId: `cert_${Date.now()}`,
+    dedupeKey: `${input.eventId}:${input.eligibleStudentId}:CERTIFICATE:${Date.now()}`,
+    retryCount: 0,
+    sentAt: delivery.status === 'SENT' ? new Date() : null,
+    createdByUserId: input.createdByUserId,
+  });
+
+  return delivery;
 }
 
 /**

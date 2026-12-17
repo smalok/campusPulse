@@ -1,0 +1,616 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Award, Eye, Mail, Save, Sparkles, Upload } from 'lucide-react';
+import { apiRequest, getMemorySessionToken } from '../../lib/api.ts';
+import { auth } from '../../lib/firebase.ts';
+import type {
+  CertificateNameLayout,
+  EventCertificateItem,
+  PresentStudentRow,
+} from '../../types/index.ts';
+import { DEFAULT_CERTIFICATE_LAYOUT } from '../../utils/attendance.ts';
+
+interface CertificateManagerPanelProps {
+  eventId: number;
+  eventTitle: string;
+  templateDataUrl?: string | null;
+  savedLayout?: CertificateNameLayout | null;
+  presentStudents: PresentStudentRow[];
+  totalEligibleCount: number;
+  certificates: EventCertificateItem[];
+  onUpdated: () => void;
+}
+
+export function CertificateManagerPanel({
+  eventId,
+  eventTitle,
+  templateDataUrl,
+  savedLayout,
+  presentStudents,
+  totalEligibleCount,
+  certificates,
+  onUpdated,
+}: CertificateManagerPanelProps) {
+  const [previewImgUrl, setPreviewImgUrl] = useState<string | null>(templateDataUrl ?? null);
+  const [layout, setLayout] = useState<CertificateNameLayout>(
+    savedLayout ?? { ...DEFAULT_CERTIFICATE_LAYOUT },
+  );
+  const [sampleName, setSampleName] = useState('Rahul Sharma');
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(
+    () => new Set(presentStudents.map((p) => p.eligibleStudentId)),
+  );
+  const [uploading, setUploading] = useState(false);
+  const [detecting, setDetecting] = useState(false);
+  const [savingLayout, setSavingLayout] = useState(false);
+  const [issuing, setIssuing] = useState(false);
+  const [previewingPdf, setPreviewingPdf] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [previewBoxWidth, setPreviewBoxWidth] = useState(700);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setPreviewImgUrl(templateDataUrl ?? null);
+  }, [templateDataUrl]);
+
+  useEffect(() => {
+    if (savedLayout) setLayout(savedLayout);
+  }, [savedLayout]);
+
+  useEffect(() => {
+    setSelectedIds(new Set(presentStudents.map((p) => p.eligibleStudentId)));
+  }, [presentStudents]);
+
+  useEffect(() => {
+    const updateSize = () => {
+      if (containerRef.current) {
+        setPreviewBoxWidth(containerRef.current.clientWidth || 700);
+      }
+    };
+    updateSize();
+    window.addEventListener('resize', updateSize);
+    return () => window.removeEventListener('resize', updateSize);
+  }, [previewImgUrl]);
+
+  const certByStudentId = useMemo(
+    () => new Map(certificates.map((c) => [c.eligibleStudentId, c])),
+    [certificates],
+  );
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError(null);
+    setNotice(null);
+
+    if (file.type !== 'image/png' && file.type !== 'image/jpeg') {
+      setError('Please upload a PNG or JPG certificate template image.');
+      return;
+    }
+    if (file.size > 3 * 1024 * 1024) {
+      setError('Certificate template must be 3 MB or smaller.');
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const dataUrl = String(reader.result || '');
+      setUploading(true);
+      try {
+        const res = await apiRequest<{ layout: CertificateNameLayout }>(
+          `/api/admin/events/${eventId}/certificate/template`,
+          {
+            method: 'PUT',
+            body: JSON.stringify({ templateDataUrl: dataUrl, layout }),
+          },
+        );
+        setPreviewImgUrl(dataUrl);
+        setLayout(res.layout);
+        setNotice(
+          'Certificate template uploaded. Click "Auto-Detect Blank Space with Gemini" or click/adjust the box manually below.',
+        );
+        onUpdated();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to upload template.');
+      } finally {
+        setUploading(false);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleDetectWithGemini = async () => {
+    setDetecting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{ layout: CertificateNameLayout; modelUsed: string }>(
+        `/api/admin/events/${eventId}/certificate/detect-slot`,
+        {
+          method: 'POST',
+          body: JSON.stringify({}),
+        },
+      );
+      setLayout(res.layout);
+      setNotice(
+        `Gemini (${res.modelUsed}) detected the name placement slot. Fine-tune with clicks or sliders if needed.`,
+      );
+      onUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Gemini auto-detection failed. You can position the name box manually below.',
+      );
+    } finally {
+      setDetecting(false);
+    }
+  };
+
+  const handleSaveLayout = async () => {
+    setSavingLayout(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{ layout: CertificateNameLayout }>(
+        `/api/admin/events/${eventId}/certificate/layout`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(layout),
+        },
+      );
+      setLayout(res.layout);
+      setNotice('Certificate name placement saved.');
+      onUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save placement.');
+    } finally {
+      setSavingLayout(false);
+    }
+  };
+
+  const handlePreviewPdf = async () => {
+    setPreviewingPdf(true);
+    setError(null);
+    try {
+      let token = getMemorySessionToken();
+      if (!token) {
+        await auth.authStateReady();
+        token = auth.currentUser ? await auth.currentUser.getIdToken() : null;
+      }
+      const res = await fetch(`/api/admin/events/${eventId}/certificate/preview`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ recipientName: sampleName, layout }),
+      });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error || 'Preview generation failed.');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      window.open(url, '_blank', 'noopener,noreferrer');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not open PDF preview.');
+    } finally {
+      setPreviewingPdf(false);
+    }
+  };
+
+  const handleIssueCertificates = async (sendEmail: boolean) => {
+    if (selectedIds.size === 0) {
+      setError('Select at least one attended participant first.');
+      return;
+    }
+    setIssuing(true);
+    setError(null);
+    setNotice(null);
+    try {
+      // Save latest layout adjustments right before issuing
+      await apiRequest(`/api/admin/events/${eventId}/certificate/layout`, {
+        method: 'PUT',
+        body: JSON.stringify(layout),
+      });
+
+      const res = await apiRequest<{
+        issuedCount: number;
+        skippedNonAttended: number;
+        emailedCount: number;
+        emailFailedCount: number;
+      }>(`/api/admin/events/${eventId}/certificate/issue`, {
+        method: 'POST',
+        body: JSON.stringify({
+          eligibleStudentIds: Array.from(selectedIds),
+          sendEmail,
+        }),
+      });
+      setNotice(
+        `Issued ${res.issuedCount} certificate(s) for "${eventTitle}". ${
+          sendEmail ? `Emailed: ${res.emailedCount} (Failed: ${res.emailFailedCount}).` : ''
+        }`,
+      );
+      onUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to issue certificates.');
+    } finally {
+      setIssuing(false);
+    }
+  };
+
+  const handleImageClickPosition = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!containerRef.current) return;
+    const rect = containerRef.current.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const clickXPct = ((e.clientX - rect.left) / rect.width) * 100;
+    const clickYPct = ((e.clientY - rect.top) / rect.height) * 100;
+    const newLeft = Math.max(0, Math.min(100 - layout.widthPct, clickXPct - layout.widthPct / 2));
+    const newTop = Math.max(0, Math.min(100 - layout.heightPct, clickYPct - layout.heightPct / 2));
+    setLayout((prev) => ({
+      ...prev,
+      xPct: Math.round(newLeft * 10) / 10,
+      yPct: Math.round(newTop * 10) / 10,
+      detectedBy: 'manual',
+    }));
+  };
+
+  const scaledPreviewFontPx = Math.max(10, layout.fontSize * (previewBoxWidth / 1000));
+
+  return (
+    <div className="space-y-6">
+      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+              <Award className="w-4 h-4 text-blue-700" aria-hidden="true" />
+              <span>Certificate Template &amp; Blank-Space Name Placer</span>
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Upload your PNG/JPG certificate with a blank name line. Auto-place with Gemini Vision
+              or click anywhere on the preview &amp; tune sliders manually without AI.
+            </p>
+          </div>
+          <label className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer">
+            <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>{uploading ? 'Uploading...' : previewImgUrl ? 'Replace Template' : 'Upload PNG / JPG'}</span>
+            <input
+              type="file"
+              accept="image/png,image/jpeg"
+              onChange={(e) => void handleFileUpload(e)}
+              disabled={uploading}
+              className="hidden"
+            />
+          </label>
+        </div>
+
+        {error && (
+          <div role="alert" className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3.5 py-2.5">
+            {error}
+          </div>
+        )}
+        {notice && (
+          <div className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3.5 py-2.5">
+            {notice}
+          </div>
+        )}
+
+        {!previewImgUrl ? (
+          <div className="border-2 border-dashed border-slate-300 rounded-xl p-10 text-center space-y-2 bg-slate-50">
+            <p className="text-sm font-medium text-slate-700">No certificate template uploaded yet</p>
+            <p className="text-xs text-slate-500">
+              Upload a clean PNG or JPG certificate (up to 3 MB) leaving a blank line for the
+              participant&apos;s name.
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            <div className="lg:col-span-8 space-y-2">
+              <div className="flex items-center justify-between text-[11px] text-slate-500">
+                <span>Click anywhere on the certificate to reposition the participant name</span>
+                <span className="font-mono">
+                  {layout.detectedBy === 'gemini' ? 'Placed by Gemini' : 'Manual position'}
+                </span>
+              </div>
+              <div
+                ref={containerRef}
+                onClick={handleImageClickPosition}
+                className="relative w-full border border-slate-300 rounded-lg overflow-hidden cursor-crosshair select-none bg-slate-100"
+              >
+                <img
+                  src={previewImgUrl}
+                  alt="Certificate template preview"
+                  className="w-full h-auto block pointer-events-none"
+                />
+                <div
+                  style={{
+                    left: `${layout.xPct}%`,
+                    top: `${layout.yPct}%`,
+                    width: `${layout.widthPct}%`,
+                    height: `${layout.heightPct}%`,
+                    color: layout.colorHex,
+                    fontSize: `${scaledPreviewFontPx}px`,
+                    justifyContent:
+                      layout.align === 'left'
+                        ? 'flex-start'
+                        : layout.align === 'right'
+                          ? 'flex-end'
+                          : 'center',
+                  }}
+                  className="absolute border-2 border-dashed border-blue-600 bg-blue-500/10 flex items-center px-1 font-bold leading-none whitespace-nowrap overflow-hidden pointer-events-none"
+                >
+                  {sampleName || 'Rahul Sharma'}
+                </div>
+              </div>
+            </div>
+
+            <div className="lg:col-span-4 space-y-3 bg-slate-50 border border-slate-200 rounded-lg p-4">
+              <button
+                type="button"
+                disabled={detecting}
+                onClick={() => void handleDetectWithGemini()}
+                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-50"
+              >
+                <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{detecting ? 'Analyzing Image...' : 'Auto-Detect Name Slot with Gemini'}</span>
+              </button>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                  Sample Preview Name
+                </label>
+                <input
+                  type="text"
+                  value={sampleName}
+                  onChange={(e) => setSampleName(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5 text-[11px]">
+                <div>
+                  <label className="block font-medium text-slate-700 mb-0.5">
+                    Left X ({layout.xPct}%)
+                  </label>
+                  <input
+                    type="range"
+                    min={0}
+                    max={85}
+                    step={0.5}
+                    value={layout.xPct}
+                    onChange={(e) =>
+                      setLayout({ ...layout, xPct: Number(e.target.value), detectedBy: 'manual' })
+                    }
+                    className="w-full"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-0.5">
+                    Top Y ({layout.yPct}%)
+                  </label>
+                  <input
+                    type="range"
+                    min={0}
+                    max={90}
+                    step={0.5}
+                    value={layout.yPct}
+                    onChange={(e) =>
+                      setLayout({ ...layout, yPct: Number(e.target.value), detectedBy: 'manual' })
+                    }
+                    className="w-full"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-0.5">
+                    Box Width ({layout.widthPct}%)
+                  </label>
+                  <input
+                    type="range"
+                    min={15}
+                    max={100}
+                    step={1}
+                    value={layout.widthPct}
+                    onChange={(e) =>
+                      setLayout({
+                        ...layout,
+                        widthPct: Number(e.target.value),
+                        detectedBy: 'manual',
+                      })
+                    }
+                    className="w-full"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-0.5">
+                    Font Size ({layout.fontSize})
+                  </label>
+                  <input
+                    type="range"
+                    min={14}
+                    max={96}
+                    step={1}
+                    value={layout.fontSize}
+                    onChange={(e) =>
+                      setLayout({
+                        ...layout,
+                        fontSize: Number(e.target.value),
+                        detectedBy: 'manual',
+                      })
+                    }
+                    className="w-full"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5 text-xs">
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    Text Color
+                  </label>
+                  <input
+                    type="color"
+                    value={layout.colorHex}
+                    onChange={(e) =>
+                      setLayout({ ...layout, colorHex: e.target.value.toUpperCase() })
+                    }
+                    className="h-8 w-full border border-slate-300 rounded cursor-pointer"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    Alignment
+                  </label>
+                  <select
+                    value={layout.align}
+                    onChange={(e) =>
+                      setLayout({
+                        ...layout,
+                        align: e.target.value as 'left' | 'center' | 'right',
+                      })
+                    }
+                    className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded"
+                  >
+                    <option value="center">Center</option>
+                    <option value="left">Left</option>
+                    <option value="right">Right</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={savingLayout}
+                  onClick={() => void handleSaveLayout()}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg"
+                >
+                  <Save className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>{savingLayout ? 'Saving...' : 'Save Placement'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={previewingPdf}
+                  onClick={() => void handlePreviewPdf()}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-800 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-lg"
+                >
+                  <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>{previewingPdf ? 'Rendering PDF...' : 'Preview Sample PDF'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Attended-Only Issuance Table */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">
+              Attended Participants Eligible for Certificates ({presentStudents.length})
+            </h3>
+            <p className="text-xs text-slate-500">
+              Certificates are issued strictly to verified <strong>PRESENT</strong> participants (
+              {Math.max(0, totalEligibleCount - presentStudents.length)} non-attended registrant(s)
+              excluded automatically).
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={!previewImgUrl || issuing || selectedIds.size === 0}
+              onClick={() => void handleIssueCertificates(false)}
+              className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg disabled:opacity-50"
+            >
+              Issue to Portal Only
+            </button>
+            <button
+              type="button"
+              disabled={!previewImgUrl || issuing || selectedIds.size === 0}
+              onClick={() => void handleIssueCertificates(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg disabled:opacity-50"
+            >
+              <Mail className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>
+                {issuing
+                  ? 'Generating & Sending...'
+                  : `Issue & Email PDF (${selectedIds.size})`}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {presentStudents.length === 0 ? (
+          <div className="p-8 text-center text-sm text-slate-500">
+            No students have marked PRESENT attendance yet. Only attended participants appear here.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                <tr>
+                  <th className="py-2.5 px-4">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all attended participants"
+                      checked={selectedIds.size === presentStudents.length}
+                      onChange={(e) =>
+                        setSelectedIds(
+                          e.target.checked
+                            ? new Set(presentStudents.map((s) => s.eligibleStudentId))
+                            : new Set(),
+                        )
+                      }
+                      className="rounded accent-blue-700"
+                    />
+                  </th>
+                  <th className="py-2.5 px-4 font-medium">Participant Name</th>
+                  <th className="py-2.5 px-4 font-medium">Email</th>
+                  <th className="py-2.5 px-4 font-medium">Certificate Status</th>
+                  <th className="py-2.5 px-4 font-medium">Certificate ID</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {presentStudents.map((st) => {
+                  const cert = certByStudentId.get(st.eligibleStudentId);
+                  return (
+                    <tr key={st.eligibleStudentId} className="hover:bg-slate-50/70">
+                      <td className="py-2.5 px-4">
+                        <input
+                          type="checkbox"
+                          checked={selectedIds.has(st.eligibleStudentId)}
+                          onChange={(e) => {
+                            const next = new Set(selectedIds);
+                            if (e.target.checked) next.add(st.eligibleStudentId);
+                            else next.delete(st.eligibleStudentId);
+                            setSelectedIds(next);
+                          }}
+                          className="rounded accent-blue-700"
+                        />
+                      </td>
+                      <td className="py-2.5 px-4 font-medium text-slate-900">{st.studentName}</td>
+                      <td className="py-2.5 px-4 text-slate-600">{st.email}</td>
+                      <td className="py-2.5 px-4">
+                        {cert ? (
+                          <span className="text-emerald-700 font-semibold">
+                            Issued {cert.emailedAt ? `· Emailed (${cert.deliveryMode})` : '· Portal'}
+                          </span>
+                        ) : (
+                          <span className="text-slate-500">Ready to issue</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono text-slate-600">
+                        {cert?.certificateNumber || '—'}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

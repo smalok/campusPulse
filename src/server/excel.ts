@@ -1,6 +1,7 @@
 import Papa from 'papaparse';
 import type { RawSpreadsheetRow } from '../utils/spreadsheet.ts';
 import type { EffectiveAttendanceStatus, EventAttendanceStats } from '../utils/attendance.ts';
+import type { CustomRegistrationField } from '../types/index.ts';
 
 export async function parseSpreadsheetBuffer(
   buffer: Buffer,
@@ -72,6 +73,10 @@ export interface EventExcelExportRow {
   distanceMeters: number | null;
   locationVerified: boolean;
   verificationNote: string | null;
+  roundsSummary?: string;
+  paymentStatus?: string;
+  paymentReference?: string | null;
+  customResponses?: Record<string, string>;
 }
 
 export interface EventExcelExportMeta {
@@ -84,6 +89,22 @@ export interface EventExcelExportMeta {
   latitude: number;
   longitude: number;
   radiusMeters: number;
+  customQuestions?: CustomRegistrationField[];
+  feedbackEntries?: Array<{
+    studentName: string;
+    studentEmail: string;
+    overallRating: number;
+    comments: string;
+    submittedAt: Date | string;
+  }>;
+  registrations?: Array<{
+    studentName: string;
+    email: string;
+    paymentStatus: string;
+    paymentTransactionId: string | null;
+    status: string;
+    submittedAt: Date | string | null;
+  }>;
 }
 
 /**
@@ -147,6 +168,10 @@ export async function generateEventAttendanceWorkbook(
     r.height = 20;
   });
 
+  const customFields = event.customQuestions ?? [];
+  const hasRounds = rows.some((r) => Boolean(r.roundsSummary));
+  const hasPayments = Boolean(event.registrations && event.registrations.length > 0);
+
   // Table header on row 10
   const headers = [
     'Student Name',
@@ -162,6 +187,9 @@ export async function generateEventAttendanceWorkbook(
     'Student Longitude',
     'Distance from Event Location (m)',
     'Location Verification Status',
+    ...(hasRounds ? ['Attendance Rounds'] : []),
+    ...(hasPayments ? ['Payment Status', 'Transaction ID / Ref'] : []),
+    ...customFields.map((q) => q.label),
   ];
 
   const headerRow = sheet.getRow(10);
@@ -221,6 +249,9 @@ export async function generateEventAttendanceWorkbook(
         ? Number(student.distanceMeters.toFixed(1))
         : '—',
       verificationLabel,
+      ...(hasRounds ? [student.roundsSummary || '—'] : []),
+      ...(hasPayments ? [student.paymentStatus || '—', student.paymentReference || '—'] : []),
+      ...customFields.map((q) => student.customResponses?.[q.id] || '—'),
     ];
     excelRow.height = 22;
 
@@ -253,10 +284,80 @@ export async function generateEventAttendanceWorkbook(
   };
 
   // Explicit readable column widths
-  const widths = [24, 30, 16, 18, 32, 14, 18, 22, 22, 16, 16, 26, 28];
+  const widths = [
+    24,
+    30,
+    16,
+    18,
+    32,
+    14,
+    18,
+    22,
+    22,
+    16,
+    16,
+    26,
+    28,
+    ...(hasRounds ? [20] : []),
+    ...(hasPayments ? [20, 24] : []),
+    ...customFields.map(() => 24),
+  ];
   widths.forEach((w, i) => {
     sheet.getColumn(i + 1).width = w;
   });
+
+  if (event.feedbackEntries && event.feedbackEntries.length > 0) {
+    const fbSheet = workbook.addWorksheet('Feedback');
+    fbSheet.addRow(['Student Name', 'Email', 'Rating (1-5)', 'Comments', 'Submitted At']).font = {
+      bold: true,
+    };
+    event.feedbackEntries.forEach((fb) => {
+      fbSheet.addRow([
+        fb.studentName,
+        fb.studentEmail,
+        fb.overallRating,
+        fb.comments,
+        new Date(fb.submittedAt).toLocaleString(),
+      ]);
+    });
+    fbSheet.columns = [
+      { width: 24 },
+      { width: 30 },
+      { width: 14 },
+      { width: 48 },
+      { width: 24 },
+    ];
+  }
+
+  if (event.registrations && event.registrations.length > 0) {
+    const paySheet = workbook.addWorksheet('Registrations & Payments');
+    paySheet.addRow([
+      'Student Name',
+      'Email',
+      'Registration Status',
+      'Payment Status',
+      'Transaction ID',
+      'Submitted At',
+    ]).font = { bold: true };
+    event.registrations.forEach((reg) => {
+      paySheet.addRow([
+        reg.studentName,
+        reg.email,
+        reg.status,
+        reg.paymentStatus,
+        reg.paymentTransactionId || '—',
+        reg.submittedAt ? new Date(reg.submittedAt).toLocaleString() : '—',
+      ]);
+    });
+    paySheet.columns = [
+      { width: 24 },
+      { width: 30 },
+      { width: 24 },
+      { width: 22 },
+      { width: 24 },
+      { width: 24 },
+    ];
+  }
 
   const arrayBuffer = await workbook.xlsx.writeBuffer();
   return Buffer.from(arrayBuffer);

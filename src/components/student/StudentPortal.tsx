@@ -2,24 +2,30 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import {
   AlertCircle,
+  Award,
   CalendarPlus,
   CheckCircle2,
   Clock,
   Crosshair,
+  Download,
   LogOut,
   Mail,
   MapPin,
   Send,
+  Star,
   User,
 } from 'lucide-react';
-import { apiRequest } from '../../lib/api.ts';
+import { apiRequest, getMemorySessionToken } from '../../lib/api.ts';
+import { auth } from '../../lib/firebase.ts';
 import type {
   AuthUser,
+  StudentDiscoverableEvent,
   StudentEligibleEvent,
   StudentPortalData,
 } from '../../types/index.ts';
 import { calculateDistanceMeters } from '../../utils/geo.ts';
 import { GeofenceMapPicker } from '../maps/GeofenceMapPicker.tsx';
+import { EventRegistrationModal } from './EventRegistrationModal.tsx';
 
 export type StudentTab = 'my_events' | 'discover' | 'history' | 'inbox' | 'profile';
 
@@ -87,9 +93,18 @@ export function StudentPortal({
 
   // Registration & absentee explanation state
   const [registeringId, setRegisteringId] = useState<number | null>(null);
+  const [registrationModalEvent, setRegistrationModalEvent] =
+    useState<StudentDiscoverableEvent | null>(null);
   const [explanationText, setExplanationText] = useState<Record<number, string>>({});
   const [submittingResponseId, setSubmittingResponseId] = useState<number | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+
+  // Feedback & certificate state
+  const [feedbackRatings, setFeedbackRatings] = useState<Record<number, number>>({});
+  const [feedbackComments, setFeedbackComments] = useState<Record<number, string>>({});
+  const [feedbackAnswers, setFeedbackAnswers] = useState<Record<number, Record<string, string>>>({});
+  const [submittingFeedbackId, setSubmittingFeedbackId] = useState<number | null>(null);
+  const [downloadingCertId, setDownloadingCertId] = useState<number | null>(null);
 
   // Profile editor state
   const [profileName, setProfileName] = useState(user.name);
@@ -208,12 +223,19 @@ export function StudentPortal({
     }
   }, [data, routeEventId, location.search, location.pathname, navigate, user.email]);
 
-  const handleSelfRegister = async (eventId: number) => {
-    setRegisteringId(eventId);
+  const handleOpenRegistration = async (ev: StudentDiscoverableEvent) => {
+    if (ev.paymentRequired || ev.customQuestions.length > 0) {
+      setRegistrationModalEvent(ev);
+      return;
+    }
+    setRegisteringId(ev.id);
     setError(null);
     setActionNotice(null);
     try {
-      await apiRequest(`/api/student/events/${eventId}/register`, { method: 'POST' });
+      await apiRequest(`/api/student/events/${ev.id}/register`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
       setActionNotice('Registration confirmed. This event now appears under My Events.');
       await loadStudentData();
       navigate('/student/events');
@@ -224,7 +246,64 @@ export function StudentPortal({
     }
   };
 
-  const requestLocationAndMarkAttendance = (ev: StudentEligibleEvent) => {
+  const handleSubmitFeedback = async (ev: StudentEligibleEvent) => {
+    const rating = feedbackRatings[ev.id] || 5;
+    setSubmittingFeedbackId(ev.id);
+    setError(null);
+    setActionNotice(null);
+    try {
+      await apiRequest(`/api/student/events/${ev.id}/feedback`, {
+        method: 'POST',
+        body: JSON.stringify({
+          overallRating: rating,
+          comments: feedbackComments[ev.id] || '',
+          answers: feedbackAnswers[ev.id] || {},
+        }),
+      });
+      setActionNotice(`Thank you! Feedback submitted for "${ev.title}".`);
+      await loadStudentData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to submit feedback.');
+    } finally {
+      setSubmittingFeedbackId(null);
+    }
+  };
+
+  const handleDownloadCertificate = async (ev: StudentEligibleEvent) => {
+    setDownloadingCertId(ev.id);
+    setError(null);
+    try {
+      let token = getMemorySessionToken();
+      if (!token) {
+        await auth.authStateReady();
+        token = auth.currentUser ? await auth.currentUser.getIdToken() : null;
+      }
+      const res = await fetch(`/api/student/events/${ev.id}/certificate`, {
+        method: 'GET',
+        credentials: 'include',
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error || 'Certificate download failed.');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${ev.title.replace(/[^a-zA-Z0-9_-]+/g, '_')}_Certificate.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to download certificate.');
+    } finally {
+      setDownloadingCertId(null);
+    }
+  };
+
+  const requestLocationAndMarkAttendance = (ev: StudentEligibleEvent, sessionId?: number) => {
     setCheckInFeedback(null);
     setActiveEventId(ev.id);
 
@@ -253,7 +332,10 @@ export function StudentPortal({
             `/api/student/events/${ev.id}/attendance`,
             {
               method: 'POST',
-              body: JSON.stringify(coords),
+              body: JSON.stringify({
+                ...coords,
+                ...(sessionId ? { sessionId } : {}),
+              }),
             },
           );
           setCheckInFeedback({ eventId: ev.id, type: 'success', text: res.message });
@@ -510,10 +592,10 @@ export function StudentPortal({
                               <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
                                 <span>{ev.eventType}</span>
                                 <span aria-hidden="true">·</span>
-                                <span className="font-mono tabular-nums">{ev.eventDate}</span>
-                                <span aria-hidden="true">·</span>
                                 <span className="font-mono tabular-nums">
-                                  {ev.startTime} – {ev.endTime}
+                                  {ev.eventStartAt && ev.eventEndAt
+                                    ? `${new Date(ev.eventStartAt).toLocaleString()} → ${new Date(ev.eventEndAt).toLocaleString()}`
+                                    : `${ev.eventDate} · ${ev.startTime} – ${ev.endTime}`}
                                 </span>
                                 <span aria-hidden="true">·</span>
                                 <span>{ev.locationName}</span>
@@ -536,17 +618,22 @@ export function StudentPortal({
                                 }`}
                               >
                                 {isPresent
-                                  ? 'Attendance Marked: PRESENT'
+                                  ? `Attended (${ev.attendedSessionsCount}/${ev.totalSessionsCount} rounds)`
                                   : isOpen
                                     ? 'Attendance Window Open'
                                     : 'Upcoming Session'}
                               </span>
 
-                              {!isPresent && isOpen && (
+                              {ev.sessions?.find((s) => s.windowState === 'OPEN' && !s.attended) && (
                                 <button
                                   type="button"
                                   disabled={geoBusy || submittingAttendance}
-                                  onClick={() => requestLocationAndMarkAttendance(ev)}
+                                  onClick={() => {
+                                    const openSess = ev.sessions.find(
+                                      (s) => s.windowState === 'OPEN' && !s.attended,
+                                    );
+                                    requestLocationAndMarkAttendance(ev, openSess?.id);
+                                  }}
                                   className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap disabled:opacity-60"
                                 >
                                   <Crosshair className="w-4 h-4" aria-hidden="true" />
@@ -555,7 +642,9 @@ export function StudentPortal({
                                       ? 'Acquiring GPS...'
                                       : submittingAttendance && isExpanded
                                         ? 'Verifying Location...'
-                                        : 'Mark Attendance'}
+                                        : ev.sessions.length > 1
+                                          ? `Mark: ${ev.sessions.find((s) => s.windowState === 'OPEN' && !s.attended)?.label}`
+                                          : 'Mark Attendance'}
                                   </span>
                                 </button>
                               )}
@@ -579,6 +668,58 @@ export function StudentPortal({
                               </button>
                             </div>
                           </div>
+
+                          {ev.sessions && ev.sessions.length > 1 && (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 pt-1">
+                              {ev.sessions.map((sess) => (
+                                <div
+                                  key={sess.id}
+                                  className={`border rounded-lg p-3 text-xs space-y-1.5 ${
+                                    sess.attended
+                                      ? 'border-emerald-200 bg-emerald-50/50'
+                                      : sess.windowState === 'OPEN'
+                                        ? 'border-blue-300 bg-blue-50/50'
+                                        : 'border-slate-200 bg-slate-50/60'
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="font-semibold text-slate-900">{sess.label}</span>
+                                    <span
+                                      className={`font-semibold ${
+                                        sess.attended
+                                          ? 'text-emerald-700'
+                                          : sess.windowState === 'OPEN'
+                                            ? 'text-blue-700'
+                                            : 'text-slate-500'
+                                      }`}
+                                    >
+                                      {sess.attended
+                                        ? 'Present'
+                                        : sess.windowState === 'OPEN'
+                                          ? 'Open Now'
+                                          : sess.windowState === 'UPCOMING'
+                                            ? 'Upcoming'
+                                            : 'Closed'}
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] font-mono text-slate-500">
+                                    {new Date(sess.opensAt).toLocaleString()} →{' '}
+                                    {new Date(sess.closesAt).toLocaleString()}
+                                  </div>
+                                  {sess.windowState === 'OPEN' && !sess.attended && (
+                                    <button
+                                      type="button"
+                                      disabled={geoBusy || submittingAttendance}
+                                      onClick={() => requestLocationAndMarkAttendance(ev, sess.id)}
+                                      className="w-full py-1.5 px-2.5 text-[11px] font-medium text-white bg-blue-700 hover:bg-blue-800 rounded"
+                                    >
+                                      Check In ({sess.label})
+                                    </button>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
 
                           {isPresent && ev.attendanceRecord && (
                             <div className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
@@ -658,7 +799,7 @@ export function StudentPortal({
                 {pastEvents.length > 0 && (
                   <section className="space-y-4">
                     <h2 className="text-base font-semibold text-slate-900">
-                      Completed Events & Absence Explanations
+                      Completed Events, Certificates &amp; Feedback
                     </h2>
                     {pastEvents.map((ev) => {
                       const isAbsent = ev.attendanceStatus === 'ABSENT';
@@ -686,6 +827,140 @@ export function StudentPortal({
                               {ev.attendanceStatus}
                             </span>
                           </div>
+
+                          {ev.attendanceStatus === 'PRESENT' && (
+                            <div className="bg-emerald-50/70 border border-emerald-200 rounded-lg p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                              <div className="flex items-center gap-2 text-emerald-900">
+                                <Award className="w-4 h-4 text-emerald-700 shrink-0" aria-hidden="true" />
+                                {ev.certificateIssued ? (
+                                  <span>
+                                    Certificate Ready ·{' '}
+                                    <span className="font-mono font-semibold">
+                                      {ev.certificateIssued.certificateNumber}
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span>
+                                    Attendance verified.{' '}
+                                    {ev.hasCertificateTemplate
+                                      ? 'Your certificate will unlock here once issued by the administrator.'
+                                      : 'Certificate template not uploaded yet.'}
+                                  </span>
+                                )}
+                              </div>
+                              {ev.certificateIssued && (
+                                <button
+                                  type="button"
+                                  disabled={downloadingCertId === ev.id}
+                                  onClick={() => void handleDownloadCertificate(ev)}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg disabled:opacity-50"
+                                >
+                                  <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                                  <span>
+                                    {downloadingCertId === ev.id
+                                      ? 'Downloading...'
+                                      : 'Download Certificate (PDF)'}
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                          {ev.feedbackEnabled && ev.eventLifecycleState === 'COMPLETED' && (
+                            <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-3 text-xs">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-semibold text-slate-900 flex items-center gap-1.5">
+                                  <Star className="w-3.5 h-3.5 text-amber-500" aria-hidden="true" />
+                                  <span>Event Feedback</span>
+                                </span>
+                                {ev.submittedFeedback && (
+                                  <span className="font-semibold text-emerald-700">
+                                    Submitted ★ {ev.submittedFeedback.overallRating} / 5
+                                  </span>
+                                )}
+                              </div>
+
+                              {ev.submittedFeedback ? (
+                                <div className="text-slate-700 space-y-1">
+                                  {ev.submittedFeedback.comments && (
+                                    <p>{ev.submittedFeedback.comments}</p>
+                                  )}
+                                  <div className="text-[11px] font-mono text-slate-500">
+                                    Submitted {new Date(ev.submittedFeedback.submittedAt).toLocaleString()}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div className="space-y-2.5">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="text-slate-600 mr-1">Overall Rating:</span>
+                                    {[1, 2, 3, 4, 5].map((num) => {
+                                      const selected = (feedbackRatings[ev.id] || 5) >= num;
+                                      return (
+                                        <button
+                                          key={num}
+                                          type="button"
+                                          onClick={() =>
+                                            setFeedbackRatings((prev) => ({ ...prev, [ev.id]: num }))
+                                          }
+                                          className={`px-2 py-1 rounded border text-xs font-semibold ${
+                                            selected
+                                              ? 'bg-amber-50 border-amber-300 text-amber-700'
+                                              : 'bg-white border-slate-200 text-slate-500'
+                                          }`}
+                                        >
+                                          ★ {num}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                  {(ev.feedbackQuestions || []).map((fq) => (
+                                    <div key={fq.id}>
+                                      <label className="block text-slate-700 mb-1">
+                                        {fq.label}
+                                        {fq.required && <span className="text-red-600 ml-0.5">*</span>}
+                                      </label>
+                                      <input
+                                        type="text"
+                                        value={feedbackAnswers[ev.id]?.[fq.id] || ''}
+                                        onChange={(e) =>
+                                          setFeedbackAnswers((prev) => ({
+                                            ...prev,
+                                            [ev.id]: {
+                                              ...(prev[ev.id] || {}),
+                                              [fq.id]: e.target.value,
+                                            },
+                                          }))
+                                        }
+                                        className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-md"
+                                      />
+                                    </div>
+                                  ))}
+                                  <textarea
+                                    rows={2}
+                                    placeholder="Share your feedback about this event or hackathon..."
+                                    value={feedbackComments[ev.id] || ''}
+                                    onChange={(e) =>
+                                      setFeedbackComments((prev) => ({
+                                        ...prev,
+                                        [ev.id]: e.target.value,
+                                      }))
+                                    }
+                                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={submittingFeedbackId === ev.id}
+                                    onClick={() => void handleSubmitFeedback(ev)}
+                                    className="px-3.5 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-50"
+                                  >
+                                    {submittingFeedbackId === ev.id
+                                      ? 'Submitting...'
+                                      : 'Submit Feedback'}
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          )}
 
                           {isAbsent && (
                             <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-3">
@@ -786,19 +1061,57 @@ export function StudentPortal({
                   >
                     <div className="space-y-1.5">
                       <div className="text-xs text-slate-500">
-                        {ev.eventType} · {ev.eventDate} · {ev.startTime} – {ev.endTime}
+                        {ev.eventType} ·{' '}
+                        {ev.eventStartAt && ev.eventEndAt
+                          ? `${new Date(ev.eventStartAt).toLocaleString()} → ${new Date(ev.eventEndAt).toLocaleString()}`
+                          : `${ev.eventDate} · ${ev.startTime} – ${ev.endTime}`}
                       </div>
-                      <h3 className="text-base font-bold text-slate-900">{ev.title}</h3>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-base font-bold text-slate-900">{ev.title}</h3>
+                        {ev.paymentRequired && (
+                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-blue-50 text-blue-800 border border-blue-200">
+                            {ev.paymentAmount ? `Fee: ${ev.paymentAmount}` : 'Paid Registration'}
+                          </span>
+                        )}
+                      </div>
                       <p className="text-sm text-slate-600">{ev.description}</p>
                       <div className="text-xs text-slate-500 pt-1">
                         Venue: {ev.locationName} (Radius {ev.radiusMeters}m)
                       </div>
+                      {ev.registrationOpenAt && (
+                        <div className="text-xs text-slate-500 flex items-center gap-1 font-mono tabular-nums">
+                          <Clock className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>
+                            Registration Opens: {new Date(ev.registrationOpenAt).toLocaleString()}
+                          </span>
+                        </div>
+                      )}
                       {ev.registrationDeadline && (
                         <div className="text-xs text-slate-500 flex items-center gap-1 font-mono tabular-nums">
                           <Clock className="w-3.5 h-3.5" aria-hidden="true" />
                           <span>
-                            Deadline: {new Date(ev.registrationDeadline).toLocaleString()}
+                            Registration Closes: {new Date(ev.registrationDeadline).toLocaleString()}
                           </span>
+                        </div>
+                      )}
+                      {ev.customQuestions.length > 0 && (
+                        <div className="text-[11px] text-slate-600">
+                          Requires {ev.customQuestions.length} extra participant detail(s).
+                        </div>
+                      )}
+                      {ev.myRegistration && (
+                        <div
+                          className={`text-xs rounded-lg p-2.5 border mt-2 ${
+                            ev.myRegistration.paymentStatus === 'REJECTED'
+                              ? 'bg-red-50 border-red-200 text-red-800'
+                              : 'bg-amber-50 border-amber-200 text-amber-900'
+                          }`}
+                        >
+                          {ev.myRegistration.paymentStatus === 'PENDING_VERIFICATION'
+                            ? `Payment verification pending (Tx/UTR: ${ev.myRegistration.paymentTransactionId}). Enrollment activates once verified.`
+                            : ev.myRegistration.paymentStatus === 'REJECTED'
+                              ? `Payment rejected: ${ev.myRegistration.adminRemarks || 'Please resubmit valid transaction ID.'}`
+                              : 'Payment link opened — enter your Transaction ID to complete registration.'}
                         </div>
                       )}
                     </div>
@@ -806,16 +1119,24 @@ export function StudentPortal({
                     <button
                       type="button"
                       disabled={!ev.registrationOpen || registeringId === ev.id}
-                      onClick={() => void handleSelfRegister(ev.id)}
+                      onClick={() => void handleOpenRegistration(ev)}
                       className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors disabled:opacity-50"
                     >
                       <CalendarPlus className="w-3.5 h-3.5" aria-hidden="true" />
                       <span>
-                        {ev.deadlinePassed
-                          ? 'Registration Closed'
-                          : registeringId === ev.id
-                            ? 'Registering...'
-                            : 'Register for Event'}
+                        {ev.registrationNotOpenYet
+                          ? 'Registration Not Open Yet'
+                          : ev.deadlinePassed
+                            ? 'Registration Closed'
+                            : registeringId === ev.id
+                              ? 'Registering...'
+                              : ev.myRegistration?.paymentStatus === 'PENDING_VERIFICATION'
+                                ? 'Update Payment / Registration Details'
+                                : ev.paymentRequired
+                                  ? 'Pay & Register'
+                                  : ev.customQuestions.length > 0
+                                    ? 'Fill Details & Register'
+                                    : 'Register for Event'}
                       </span>
                     </button>
                   </article>
@@ -1037,6 +1358,20 @@ export function StudentPortal({
           </form>
         )}
       </main>
+
+      {registrationModalEvent && (
+        <EventRegistrationModal
+          event={registrationModalEvent}
+          onClose={() => setRegistrationModalEvent(null)}
+          onCompleted={(msg, enrolledImmediately) => {
+            setRegistrationModalEvent(null);
+            setActionNotice(msg);
+            void loadStudentData().then(() => {
+              if (enrolledImmediately) navigate('/student/events');
+            });
+          }}
+        />
+      )}
     </div>
   );
 }
