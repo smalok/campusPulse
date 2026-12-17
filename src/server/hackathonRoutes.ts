@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
-import { and, asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   appSettings,
@@ -20,20 +20,28 @@ import {
   safeParseFeedbackQuestions,
 } from '../utils/attendance.ts';
 import { isValidEmail } from '../utils/spreadsheet.ts';
-import { requireAdmin, requireAuth, requireMainAdmin, type AuthRequest } from './auth.ts';
+import {
+  requireAdmin,
+  requireAuth,
+  requireMainAdmin,
+  verifyCertificateDownloadToken,
+  type AuthRequest,
+} from './auth.ts';
 import {
   buildCertificateNumber,
   generateCertificatePdfBuffer,
   parseCertificateTemplateDataUrl,
 } from './certificates.ts';
-import { sendCertificateEmail } from './email.ts';
+import { resolveMailer, sendCertificateEmail, type ResolvedMailer } from './email.ts';
 import { detectCertificateNameSlotWithGemini } from './gemini.ts';
 import { logAudit, parsePositiveInt } from './hackathonHelpers.ts';
 
 function getAppUrl(req: Request): string {
-  if (process.env['APP_URL']) return process.env['APP_URL'];
-  const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
-  const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:3000';
+  if (process.env['APP_URL']) return process.env['APP_URL'].trim().replace(/\/+$/, '');
+  const rawProto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
+  const proto = rawProto.split(',')[0].trim() || 'http';
+  const rawHost = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:3000';
+  const host = rawHost.split(',')[0].trim();
   return `${proto}://${host}`;
 }
 
@@ -934,70 +942,92 @@ export function createHackathonRouter(): Router {
         const issuedRows: Array<typeof eventCertificates.$inferSelect> = [];
         let emailedCount = 0;
         let emailFailedCount = 0;
+        let emailErrorSample: string | null = null;
 
-        for (const student of attendedTargets) {
-          const certificateNumber = buildCertificateNumber(eventId, student.id);
-          const pdfBuffer = await generateCertificatePdfBuffer({
-            templateDataUrl: ev.certificateTemplateDataUrl,
-            recipientName: student.studentName,
-            certificateNumber,
-            layout,
-          });
+        let sharedMailer: ResolvedMailer | null = null;
+        if (sendEmail) {
+          sharedMailer = await resolveMailer({ pool: attendedTargets.length > 1 });
+        }
 
-          let deliveryMode: 'SMTP' | 'INTERNAL_OUTBOX' | 'PORTAL_ONLY' = 'PORTAL_ONLY';
-          let emailedAt: Date | null = null;
-          let emailError: string | null = null;
-
-          if (sendEmail) {
-            const mailResult = await sendCertificateEmail({
-              eventId,
-              eligibleStudentId: student.id,
+        try {
+          for (const student of attendedTargets) {
+            const certificateNumber = buildCertificateNumber(eventId, student.id);
+            const normalizedEmail = student.email.trim().toLowerCase();
+            const pdfBuffer = await generateCertificatePdfBuffer({
+              templateDataUrl: ev.certificateTemplateDataUrl,
               recipientName: student.studentName,
-              recipientEmail: student.email,
-              eventTitle: ev.title,
               certificateNumber,
-              pdfBuffer,
-              appUrl,
-              createdByUserId: req.authUser!.id,
+              layout,
             });
-            deliveryMode = mailResult.deliveryMode;
-            if (mailResult.status === 'SENT') {
-              emailedAt = new Date();
-              emailedCount++;
-            } else {
-              emailError = mailResult.errorMessage;
-              emailFailedCount++;
-            }
-          }
 
-          const [saved] = await db
-            .insert(eventCertificates)
-            .values({
-              eventId,
-              eligibleStudentId: student.id,
-              userId: student.userId,
-              recipientName: student.studentName,
-              recipientEmail: student.email,
-              certificateNumber,
-              issuedByUserId: req.authUser!.id,
-              issuedAt: new Date(),
-              emailedAt,
-              deliveryMode,
-              emailError,
-            })
-            .onConflictDoUpdate({
-              target: [eventCertificates.eventId, eventCertificates.eligibleStudentId],
-              set: {
+            let deliveryMode: 'SMTP' | 'INTERNAL_OUTBOX' | 'PORTAL_ONLY' = 'PORTAL_ONLY';
+            let emailedAt: Date | null = null;
+            let emailError: string | null = null;
+
+            if (sendEmail) {
+              const mailResult = await sendCertificateEmail({
+                eventId,
+                eligibleStudentId: student.id,
                 recipientName: student.studentName,
-                recipientEmail: student.email,
+                recipientEmail: normalizedEmail,
+                eventTitle: ev.title,
+                certificateNumber,
+                pdfBuffer,
+                appUrl,
+                createdByUserId: req.authUser!.id,
+                mailer: sharedMailer,
+              });
+              deliveryMode = mailResult.deliveryMode;
+              if (mailResult.status === 'SENT') {
+                emailedAt = new Date();
+                emailedCount++;
+              } else {
+                emailError = mailResult.errorMessage;
+                if (!emailErrorSample && emailError) {
+                  emailErrorSample = emailError;
+                }
+                emailFailedCount++;
+              }
+            }
+
+            const [saved] = await db
+              .insert(eventCertificates)
+              .values({
+                eventId,
+                eligibleStudentId: student.id,
+                userId: student.userId,
+                recipientName: student.studentName,
+                recipientEmail: normalizedEmail,
+                certificateNumber,
                 issuedByUserId: req.authUser!.id,
                 issuedAt: new Date(),
-                ...(sendEmail ? { emailedAt, deliveryMode, emailError } : {}),
-              },
-            })
-            .returning();
+                emailedAt,
+                deliveryMode,
+                emailError,
+              })
+              .onConflictDoUpdate({
+                target: [eventCertificates.eventId, eventCertificates.eligibleStudentId],
+                set: {
+                  userId: student.userId,
+                  recipientName: student.studentName,
+                  recipientEmail: normalizedEmail,
+                  issuedByUserId: req.authUser!.id,
+                  issuedAt: new Date(),
+                  ...(sendEmail ? { emailedAt, deliveryMode, emailError } : {}),
+                },
+              })
+              .returning();
 
-          if (saved) issuedRows.push(saved);
+            if (saved) issuedRows.push(saved);
+          }
+        } finally {
+          if (sharedMailer) {
+            try {
+              sharedMailer.transporter.close();
+            } catch {
+              // Ignore transport close error
+            }
+          }
         }
 
         await logAudit(
@@ -1013,6 +1043,7 @@ export function createHackathonRouter(): Router {
           skippedNonAttended,
           emailedCount,
           emailFailedCount,
+          emailErrorSample,
           certificates: issuedRows,
         });
       } catch (error) {
@@ -1021,6 +1052,108 @@ export function createHackathonRouter(): Router {
       }
     },
   );
+
+  // Direct signed certificate PDF download endpoint for email links (verifies HMAC + PRESENT attendance)
+  router.get('/certificates/download', async (req: Request, res: Response) => {
+    try {
+      const token = String(req.query.token || '').trim();
+      const claims = verifyCertificateDownloadToken(token);
+      if (!claims) {
+        res.status(403).json({
+          error:
+            'Invalid or expired certificate download link. Please sign in to CampusPulse to download your certificate.',
+        });
+        return;
+      }
+
+      const [ev] = await db
+        .select()
+        .from(events)
+        .where(eq(events.id, claims.eventId))
+        .limit(1);
+      if (!ev || !ev.certificateTemplateDataUrl) {
+        res.status(404).json({ error: 'Certificate template is not configured for this event.' });
+        return;
+      }
+
+      const [enrollment] = await db
+        .select()
+        .from(eventEligibleStudents)
+        .where(
+          and(
+            eq(eventEligibleStudents.id, claims.eligibleStudentId),
+            eq(eventEligibleStudents.eventId, claims.eventId),
+            sql`lower(${eventEligibleStudents.email}) = ${claims.email}`,
+          ),
+        )
+        .limit(1);
+
+      if (!enrollment) {
+        res.status(403).json({ error: 'Certificate recipient record not found.' });
+        return;
+      }
+
+      const [presentRec] = await db
+        .select({ id: attendanceRecords.id })
+        .from(attendanceRecords)
+        .where(
+          and(
+            eq(attendanceRecords.eventId, claims.eventId),
+            eq(attendanceRecords.eligibleStudentId, enrollment.id),
+            eq(attendanceRecords.status, 'PRESENT'),
+          ),
+        )
+        .limit(1);
+
+      if (!presentRec) {
+        res.status(403).json({
+          error: 'Certificates are available only to participants who attended the event.',
+        });
+        return;
+      }
+
+      const [cert] = await db
+        .select()
+        .from(eventCertificates)
+        .where(
+          and(
+            eq(eventCertificates.eventId, claims.eventId),
+            eq(eventCertificates.eligibleStudentId, enrollment.id),
+          ),
+        )
+        .limit(1);
+
+      if (!cert) {
+        res.status(404).json({
+          error: 'This certificate has not been issued by the event administrator yet.',
+        });
+        return;
+      }
+
+      const pdfBuffer = await generateCertificatePdfBuffer({
+        templateDataUrl: ev.certificateTemplateDataUrl,
+        recipientName: cert.recipientName || enrollment.studentName,
+        certificateNumber: cert.certificateNumber,
+        layout: safeParseCertificateLayout(ev.certificateNameLayoutJson),
+      });
+
+      const safeSlug =
+        (cert.recipientName || enrollment.studentName)
+          .trim()
+          .replace(/[^a-zA-Z0-9_-]+/g, '_')
+          .slice(0, 40) || 'Participant';
+
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${safeSlug}_Certificate_${cert.certificateNumber}.pdf"`,
+      );
+      res.send(pdfBuffer);
+    } catch (error) {
+      console.error('Signed certificate download failed:', error);
+      res.status(500).json({ error: 'Failed to generate certificate download.' });
+    }
+  });
 
   router.get(
     '/student/events/:id/certificate',
@@ -1039,14 +1172,14 @@ export function createHackathonRouter(): Router {
           return;
         }
 
-        const studentEmail = req.authUser!.email.toLowerCase();
+        const studentEmail = req.authUser!.email.trim().toLowerCase();
         const [enrollment] = await db
           .select()
           .from(eventEligibleStudents)
           .where(
             and(
               eq(eventEligibleStudents.eventId, eventId),
-              eq(eventEligibleStudents.email, studentEmail),
+              sql`lower(${eventEligibleStudents.email}) = ${studentEmail}`,
             ),
           )
           .limit(1);

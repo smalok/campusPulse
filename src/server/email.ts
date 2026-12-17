@@ -6,12 +6,15 @@ import {
   absenteeResponses,
   auditLogs,
   emailLogs,
+  eventCertificates,
   eventEligibleStudents,
   events,
   mailSettings,
 } from '../db/schema.ts';
 import type { MailSettingsPublic } from '../types/index.ts';
-import { sanitizeEmailTemplateVariables } from '../utils/attendance.ts';
+import { safeParseCertificateLayout, sanitizeEmailTemplateVariables } from '../utils/attendance.ts';
+import { signCertificateDownloadToken } from './auth.ts';
+import { buildCertificateNumber, generateCertificatePdfBuffer } from './certificates.ts';
 import { decryptSecret, hasPersistentEncryptionKey, maskEmailAddress } from './crypto.ts';
 
 export interface OutboundEmailItem {
@@ -37,7 +40,7 @@ export interface BatchSendSummary {
   logs: Array<typeof emailLogs.$inferSelect>;
 }
 
-interface ResolvedMailer {
+export interface ResolvedMailer {
   source: 'DB' | 'ENV';
   host: string;
   port: number;
@@ -46,7 +49,7 @@ interface ResolvedMailer {
   transporter: Transporter;
 }
 
-async function resolveMailer(): Promise<ResolvedMailer | null> {
+export async function resolveMailer(options: { pool?: boolean } = {}): Promise<ResolvedMailer | null> {
   try {
     const dbRows = await db.select().from(mailSettings).limit(1);
     const row = dbRows[0];
@@ -65,6 +68,7 @@ async function resolveMailer(): Promise<ResolvedMailer | null> {
           host: row.smtpHost,
           port,
           secure: port === 465,
+          ...(options.pool ? { pool: true, maxConnections: 3, maxMessages: 100 } : {}),
           auth: { user: row.smtpUser, pass },
         }),
       };
@@ -91,6 +95,7 @@ async function resolveMailer(): Promise<ResolvedMailer | null> {
       host,
       port,
       secure: port === 465,
+      ...(options.pool ? { pool: true, maxConnections: 3, maxMessages: 100 } : {}),
       auth: { user, pass },
     }),
   };
@@ -226,12 +231,22 @@ export interface EmailAttachment {
   contentType: string;
 }
 
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 async function dispatchSingleEmail(
   mailer: ResolvedMailer | null,
   to: string,
   subject: string,
   body: string,
   attachments?: EmailAttachment[],
+  html?: string,
 ): Promise<{ status: 'SENT' | 'FAILED'; deliveryMode: 'SMTP' | 'INTERNAL_OUTBOX'; errorMessage: string | null }> {
   if (!mailer) {
     return {
@@ -247,6 +262,7 @@ async function dispatchSingleEmail(
       to,
       subject,
       text: body,
+      ...(html ? { html } : {}),
       ...(attachments && attachments.length > 0 ? { attachments } : {}),
     });
     return { status: 'SENT', deliveryMode: 'SMTP', errorMessage: null };
@@ -254,6 +270,48 @@ async function dispatchSingleEmail(
     const message = err instanceof Error ? err.message : 'SMTP delivery failed';
     return { status: 'FAILED', deliveryMode: 'SMTP', errorMessage: message };
   }
+}
+
+export function buildCertificateEmailContent(input: {
+  eventId: number;
+  eligibleStudentId: number;
+  recipientName: string;
+  recipientEmail: string;
+  eventTitle: string;
+  certificateNumber: string;
+  appUrl: string;
+}) {
+  const baseUrl = input.appUrl.replace(/\/+$/, '');
+  const normalizedEmail = input.recipientEmail.trim().toLowerCase();
+  const dlToken = signCertificateDownloadToken({
+    eventId: input.eventId,
+    eligibleStudentId: input.eligibleStudentId,
+    email: normalizedEmail,
+    certificateNumber: input.certificateNumber,
+  });
+  const downloadUrl = `${baseUrl}/api/certificates/download?token=${encodeURIComponent(dlToken)}`;
+  const portalUrl = `${baseUrl}/student/events/${input.eventId}?action=certificate`;
+
+  const subject = `Certificate of Participation — ${input.eventTitle} (${input.certificateNumber})`;
+  const body = `Dear ${input.recipientName},\n\nThank you for attending "${input.eventTitle}". Your participation has been verified, and your official certificate (ID: ${input.certificateNumber}) is attached to this email as a PDF.\n\nDownload your PDF certificate directly:\n${downloadUrl}\n\nOr open it inside your CampusPulse student portal:\n${portalUrl}\n\nRegards,\nCollege Administration`;
+
+  const html = `
+<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; color: #0f172a; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff;">
+  <div style="font-size: 12px; font-weight: 600; color: #1d4ed8; letter-spacing: 0.04em; text-transform: uppercase;">CampusPulse · Certificate of Participation</div>
+  <h2 style="margin: 8px 0 12px; font-size: 20px; color: #0f172a;">${escapeHtml(input.eventTitle)}</h2>
+  <p style="margin: 0 0 12px; font-size: 14px; line-height: 1.6; color: #334155;">Dear <strong>${escapeHtml(input.recipientName)}</strong>,</p>
+  <p style="margin: 0 0 16px; font-size: 14px; line-height: 1.6; color: #334155;">Thank you for attending <strong>${escapeHtml(input.eventTitle)}</strong>. Your verified attendance certificate is attached to this email as a PDF, and you can also download it directly below or inside the CampusPulse portal.</p>
+  <div style="padding: 12px 14px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; margin-bottom: 18px; font-size: 13px; color: #475569;">
+    Certificate ID: <strong style="font-family: monospace; color: #0f172a;">${escapeHtml(input.certificateNumber)}</strong>
+  </div>
+  <div style="margin: 20px 0;">
+    <a href="${escapeHtml(downloadUrl)}" style="display: inline-block; background: #047857; color: #ffffff; text-decoration: none; font-weight: 600; font-size: 14px; padding: 11px 20px; border-radius: 8px; margin-right: 10px;">Download Certificate (PDF)</a>
+    <a href="${escapeHtml(portalUrl)}" style="display: inline-block; background: #f1f5f9; color: #1e293b; text-decoration: none; font-weight: 600; font-size: 14px; padding: 11px 18px; border-radius: 8px; border: 1px solid #cbd5e1;">Open in CampusPulse</a>
+  </div>
+  <p style="margin: 16px 0 0; font-size: 12px; color: #64748b;">Regards,<br/>College Administration</p>
+</div>`.trim();
+
+  return { subject, body, html, downloadUrl, portalUrl };
 }
 
 export async function sendCertificateEmail(input: {
@@ -266,30 +324,46 @@ export async function sendCertificateEmail(input: {
   pdfBuffer: Buffer;
   appUrl: string;
   createdByUserId: number | null;
+  mailer?: ResolvedMailer | null;
 }): Promise<{ status: 'SENT' | 'FAILED'; deliveryMode: 'SMTP' | 'INTERNAL_OUTBOX'; errorMessage: string | null }> {
-  const mailer = await resolveMailer();
+  const normalizedEmail = input.recipientEmail.trim().toLowerCase();
+  const resolved = input.mailer !== undefined ? input.mailer : await resolveMailer();
   const safeSlug =
     input.recipientName
       .trim()
       .replace(/[^a-zA-Z0-9_-]+/g, '_')
       .slice(0, 40) || 'Participant';
-  const subject = `Certificate of Participation — ${input.eventTitle} (${input.certificateNumber})`;
-  const portalUrl = `${input.appUrl.replace(/\/+$/, '')}/student/events/${input.eventId}`;
-  const body = `Dear ${input.recipientName},\n\nThank you for attending "${input.eventTitle}". Your participation has been verified, and your official certificate (ID: ${input.certificateNumber}) is attached as a PDF.\n\nYou can also download it anytime inside your CampusPulse portal:\n${portalUrl}\n\nRegards,\nCollege Administration`;
 
-  const delivery = await dispatchSingleEmail(mailer, input.recipientEmail, subject, body, [
-    {
-      filename: `${safeSlug}_Certificate_${input.certificateNumber}.pdf`,
-      content: input.pdfBuffer,
-      contentType: 'application/pdf',
-    },
-  ]);
+  const { subject, body, html } = buildCertificateEmailContent({
+    eventId: input.eventId,
+    eligibleStudentId: input.eligibleStudentId,
+    recipientName: input.recipientName,
+    recipientEmail: normalizedEmail,
+    eventTitle: input.eventTitle,
+    certificateNumber: input.certificateNumber,
+    appUrl: input.appUrl,
+  });
+
+  const delivery = await dispatchSingleEmail(
+    resolved,
+    normalizedEmail,
+    subject,
+    body,
+    [
+      {
+        filename: `${safeSlug}_Certificate_${input.certificateNumber}.pdf`,
+        content: input.pdfBuffer,
+        contentType: 'application/pdf',
+      },
+    ],
+    html,
+  );
 
   await db.insert(emailLogs).values({
     eventId: input.eventId,
     eligibleStudentId: input.eligibleStudentId,
     recipientName: input.recipientName,
-    recipientEmail: input.recipientEmail,
+    recipientEmail: normalizedEmail,
     emailType: 'CERTIFICATE',
     subject,
     body,
@@ -297,7 +371,7 @@ export async function sendCertificateEmail(input: {
     deliveryMode: delivery.deliveryMode,
     errorMessage: delivery.errorMessage,
     batchId: `cert_${Date.now()}`,
-    dedupeKey: `${input.eventId}:${input.eligibleStudentId}:CERTIFICATE:${Date.now()}`,
+    dedupeKey: `${input.eventId}:${input.eligibleStudentId}:CERTIFICATE:${Date.now()}:${crypto.randomBytes(2).toString('hex')}`,
     retryCount: 0,
     sentAt: delivery.status === 'SENT' ? new Date() : null,
     createdByUserId: input.createdByUserId,
@@ -552,11 +626,53 @@ export async function retryEmailLog(logId: number): Promise<typeof emailLogs.$in
   if (!existing) return null;
 
   const mailer = await resolveMailer();
+  let attachments: EmailAttachment[] | undefined;
+
+  if (existing.emailType === 'CERTIFICATE' && existing.eventId && existing.eligibleStudentId) {
+    const [ev] = await db.select().from(events).where(eq(events.id, existing.eventId)).limit(1);
+    const [cert] = await db
+      .select()
+      .from(eventCertificates)
+      .where(
+        and(
+          eq(eventCertificates.eventId, existing.eventId),
+          eq(eventCertificates.eligibleStudentId, existing.eligibleStudentId),
+        ),
+      )
+      .limit(1);
+
+    if (ev?.certificateTemplateDataUrl) {
+      const certNum =
+        cert?.certificateNumber ||
+        buildCertificateNumber(existing.eventId, existing.eligibleStudentId);
+      const recipientName = cert?.recipientName || existing.recipientName;
+      const pdfBuffer = await generateCertificatePdfBuffer({
+        templateDataUrl: ev.certificateTemplateDataUrl,
+        recipientName,
+        certificateNumber: certNum,
+        layout: safeParseCertificateLayout(ev.certificateNameLayoutJson),
+      });
+      const safeSlug =
+        recipientName
+          .trim()
+          .replace(/[^a-zA-Z0-9_-]+/g, '_')
+          .slice(0, 40) || 'Participant';
+      attachments = [
+        {
+          filename: `${safeSlug}_Certificate_${certNum}.pdf`,
+          content: pdfBuffer,
+          contentType: 'application/pdf',
+        },
+      ];
+    }
+  }
+
   const delivery = await dispatchSingleEmail(
     mailer,
     existing.recipientEmail,
     existing.subject,
     existing.body,
+    attachments,
   );
 
   const updated = await db

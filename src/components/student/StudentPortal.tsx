@@ -203,6 +203,16 @@ export function StudentPortal({
                 `"${matchedEligible.title}" is currently ${matchedEligible.windowState}. Absence explanations become available after the attendance window closes.`,
               );
             }
+          } else if (action === 'certificate') {
+            if (matchedEligible.certificateIssued) {
+              setActionNotice(
+                `Your verified certificate (${matchedEligible.certificateIssued.certificateNumber}) for "${matchedEligible.title}" is ready to download below.`,
+              );
+            }
+            window.setTimeout(() => {
+              const el = document.getElementById(`event-card-${targetId}`);
+              el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }, 120);
           } else {
             window.setTimeout(() => {
               const el = document.getElementById(`event-card-${targetId}`);
@@ -269,8 +279,8 @@ export function StudentPortal({
     }
   };
 
-  const handleDownloadCertificate = async (ev: StudentEligibleEvent) => {
-    setDownloadingCertId(ev.id);
+  const handleDownloadCertificateByEvent = async (eventId: number, titleSlug = 'Event') => {
+    setDownloadingCertId(eventId);
     setError(null);
     try {
       let token = getMemorySessionToken();
@@ -278,7 +288,7 @@ export function StudentPortal({
         await auth.authStateReady();
         token = auth.currentUser ? await auth.currentUser.getIdToken() : null;
       }
-      const res = await fetch(`/api/student/events/${ev.id}/certificate`, {
+      const res = await fetch(`/api/student/events/${eventId}/certificate`, {
         method: 'GET',
         credentials: 'include',
         headers: token ? { Authorization: `Bearer ${token}` } : undefined,
@@ -291,16 +301,57 @@ export function StudentPortal({
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${ev.title.replace(/[^a-zA-Z0-9_-]+/g, '_')}_Certificate.pdf`;
+      a.download = `${titleSlug.replace(/[^a-zA-Z0-9_-]+/g, '_')}_Certificate.pdf`;
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to download certificate.');
     } finally {
       setDownloadingCertId(null);
     }
+  };
+
+  const handleDownloadCertificate = (ev: StudentEligibleEvent) =>
+    handleDownloadCertificateByEvent(ev.id, ev.title);
+
+  const renderCertificateCard = (ev: StudentEligibleEvent) => {
+    if (ev.attendanceStatus !== 'PRESENT' || (!ev.certificateIssued && !ev.hasCertificateTemplate)) {
+      return null;
+    }
+    return (
+      <div className="bg-emerald-50/70 border border-emerald-200 rounded-lg p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex items-center gap-2 text-emerald-900">
+          <Award className="w-4 h-4 text-emerald-700 shrink-0" aria-hidden="true" />
+          {ev.certificateIssued ? (
+            <span>
+              Certificate Ready ·{' '}
+              <span className="font-mono font-semibold">
+                {ev.certificateIssued.certificateNumber}
+              </span>
+            </span>
+          ) : (
+            <span>
+              Attendance verified. Your certificate will unlock here once issued by the event administrator.
+            </span>
+          )}
+        </div>
+        {ev.certificateIssued && (
+          <button
+            type="button"
+            disabled={downloadingCertId === ev.id}
+            onClick={() => void handleDownloadCertificate(ev)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg disabled:opacity-50"
+          >
+            <Download className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>
+              {downloadingCertId === ev.id ? 'Downloading...' : 'Download Certificate (PDF)'}
+            </span>
+          </button>
+        )}
+      </div>
+    );
   };
 
   const requestLocationAndMarkAttendance = (ev: StudentEligibleEvent, sessionId?: number) => {
@@ -447,7 +498,7 @@ export function StudentPortal({
                 { id: 'my_events', label: 'My Events' },
                 { id: 'discover', label: 'Open Events' },
                 { id: 'history', label: 'Attendance History' },
-                { id: 'inbox', label: 'Notices' },
+                { id: 'inbox', label: myEmails.length > 0 ? `Notices (${myEmails.length})` : 'Notices' },
                 { id: 'profile', label: 'Profile' },
               ] as const
             ).map((item) => (
@@ -483,7 +534,7 @@ export function StudentPortal({
               { id: 'my_events', label: 'My Events' },
               { id: 'discover', label: 'Open Events' },
               { id: 'history', label: 'History' },
-              { id: 'inbox', label: 'Notices' },
+              { id: 'inbox', label: myEmails.length > 0 ? `Notices (${myEmails.length})` : 'Notices' },
               { id: 'profile', label: 'Profile' },
             ] as const
           ).map((item) => (
@@ -737,6 +788,8 @@ export function StudentPortal({
                             </div>
                           )}
 
+                          {renderCertificateCard(ev)}
+
                           {isExpanded && checkInFeedback && checkInFeedback.eventId === ev.id && (
                             <div
                               role="alert"
@@ -828,43 +881,7 @@ export function StudentPortal({
                             </span>
                           </div>
 
-                          {ev.attendanceStatus === 'PRESENT' && (
-                            <div className="bg-emerald-50/70 border border-emerald-200 rounded-lg p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
-                              <div className="flex items-center gap-2 text-emerald-900">
-                                <Award className="w-4 h-4 text-emerald-700 shrink-0" aria-hidden="true" />
-                                {ev.certificateIssued ? (
-                                  <span>
-                                    Certificate Ready ·{' '}
-                                    <span className="font-mono font-semibold">
-                                      {ev.certificateIssued.certificateNumber}
-                                    </span>
-                                  </span>
-                                ) : (
-                                  <span>
-                                    Attendance verified.{' '}
-                                    {ev.hasCertificateTemplate
-                                      ? 'Your certificate will unlock here once issued by the administrator.'
-                                      : 'Certificate template not uploaded yet.'}
-                                  </span>
-                                )}
-                              </div>
-                              {ev.certificateIssued && (
-                                <button
-                                  type="button"
-                                  disabled={downloadingCertId === ev.id}
-                                  onClick={() => void handleDownloadCertificate(ev)}
-                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg disabled:opacity-50"
-                                >
-                                  <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                                  <span>
-                                    {downloadingCertId === ev.id
-                                      ? 'Downloading...'
-                                      : 'Download Certificate (PDF)'}
-                                  </span>
-                                </button>
-                              )}
-                            </div>
-                          )}
+                          {renderCertificateCard(ev)}
 
                           {ev.feedbackEnabled && ev.eventLifecycleState === 'COMPLETED' && (
                             <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-3 text-xs">
@@ -1165,6 +1182,7 @@ export function StudentPortal({
                       <th className="py-3 px-4 font-medium">Status</th>
                       <th className="py-3 px-4 font-medium">Marked At</th>
                       <th className="py-3 px-4 font-medium text-right">Distance</th>
+                      <th className="py-3 px-4 font-medium text-right">Certificate</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -1198,6 +1216,23 @@ export function StudentPortal({
                             ? `${ev.attendanceRecord.distanceMeters.toFixed(1)}m`
                             : '—'}
                         </td>
+                        <td className="py-2.5 px-4 text-xs text-right whitespace-nowrap">
+                          {ev.certificateIssued ? (
+                            <button
+                              type="button"
+                              disabled={downloadingCertId === ev.id}
+                              onClick={() => void handleDownloadCertificate(ev)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-white bg-emerald-700 hover:bg-emerald-800 rounded disabled:opacity-50"
+                            >
+                              <Download className="w-3 h-3" aria-hidden="true" />
+                              <span>{downloadingCertId === ev.id ? 'Downloading...' : 'PDF'}</span>
+                            </button>
+                          ) : ev.attendanceStatus === 'PRESENT' ? (
+                            <span className="text-slate-500">Pending issue</span>
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -1224,25 +1259,77 @@ export function StudentPortal({
               </div>
             ) : (
               <div className="space-y-3">
-                {myEmails.map((msg) => (
-                  <article
-                    key={msg.id}
-                    className="bg-white border border-slate-200 rounded-xl p-5 space-y-2"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
-                        <Mail className="w-4 h-4 text-blue-700 shrink-0" aria-hidden="true" />
-                        <span>{msg.subject}</span>
+                {myEmails.map((msg) => {
+                  const matchedEvent = eligibleEvents.find((e) => e.id === msg.eventId);
+                  const isCertMail = msg.emailType === 'CERTIFICATE';
+                  return (
+                    <article
+                      key={msg.id}
+                      className={`bg-white border rounded-xl p-5 space-y-3 ${
+                        isCertMail ? 'border-emerald-200 ring-1 ring-emerald-100' : 'border-slate-200'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                          {isCertMail ? (
+                            <Award className="w-4 h-4 text-emerald-700 shrink-0" aria-hidden="true" />
+                          ) : (
+                            <Mail className="w-4 h-4 text-blue-700 shrink-0" aria-hidden="true" />
+                          )}
+                          <span>{msg.subject}</span>
+                        </div>
+                        <span className="text-xs font-mono tabular-nums text-slate-500">
+                          {new Date(msg.sentAt || msg.createdAt).toLocaleString()}
+                        </span>
                       </div>
-                      <span className="text-xs font-mono tabular-nums text-slate-500">
-                        {new Date(msg.sentAt || msg.createdAt).toLocaleString()}
-                      </span>
-                    </div>
-                    <pre className="whitespace-pre-wrap font-sans text-sm text-slate-700 leading-relaxed pt-1">
-                      {msg.body}
-                    </pre>
-                  </article>
-                ))}
+                      <pre className="whitespace-pre-wrap font-sans text-sm text-slate-700 leading-relaxed pt-1">
+                        {msg.body}
+                      </pre>
+                      {isCertMail && msg.eventId && (
+                        <div className="bg-emerald-50 border border-emerald-200 rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                          <div className="text-xs text-emerald-900 space-y-0.5">
+                            <div className="font-semibold">
+                              Attached PDF Certificate
+                              {matchedEvent?.certificateIssued
+                                ? ` · ${matchedEvent.certificateIssued.certificateNumber}`
+                                : ''}
+                            </div>
+                            <div className="text-emerald-700">
+                              Click below to download your personalized certificate PDF directly from this notice.
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => navigate(`/student/events/${msg.eventId}`)}
+                              className="px-3 py-1.5 text-xs font-medium text-emerald-900 bg-white border border-emerald-300 hover:bg-emerald-100 rounded-lg"
+                            >
+                              View Event
+                            </button>
+                            <button
+                              type="button"
+                              disabled={downloadingCertId === msg.eventId}
+                              onClick={() =>
+                                void handleDownloadCertificateByEvent(
+                                  msg.eventId!,
+                                  matchedEvent?.title || msg.subject,
+                                )
+                              }
+                              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg disabled:opacity-50"
+                            >
+                              <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>
+                                {downloadingCertId === msg.eventId
+                                  ? 'Downloading...'
+                                  : 'Download Certificate (PDF)'}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
               </div>
             )}
           </div>

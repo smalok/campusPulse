@@ -42,6 +42,7 @@ export function CertificateManagerPanel({
   const [detecting, setDetecting] = useState(false);
   const [savingLayout, setSavingLayout] = useState(false);
   const [issuing, setIssuing] = useState(false);
+  const [issuingStudentId, setIssuingStudentId] = useState<number | null>(null);
   const [previewingPdf, setPreviewingPdf] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -58,6 +59,9 @@ export function CertificateManagerPanel({
 
   useEffect(() => {
     setSelectedIds(new Set(presentStudents.map((p) => p.eligibleStudentId)));
+    if (presentStudents.length > 0 && sampleName === 'Rahul Sharma') {
+      setSampleName(presentStudents[0].studentName);
+    }
   }, [presentStudents]);
 
   useEffect(() => {
@@ -168,7 +172,9 @@ export function CertificateManagerPanel({
     }
   };
 
-  const handlePreviewPdf = async () => {
+  const handlePreviewPdf = async (overrideName?: string) => {
+    const nameToRender = (overrideName ?? sampleName).trim() || 'Rahul Sharma';
+    if (overrideName) setSampleName(overrideName);
     setPreviewingPdf(true);
     setError(null);
     try {
@@ -184,7 +190,7 @@ export function CertificateManagerPanel({
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify({ recipientName: sampleName, layout }),
+        body: JSON.stringify({ recipientName: nameToRender, layout }),
       });
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { error?: string };
@@ -192,7 +198,16 @@ export function CertificateManagerPanel({
       }
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
-      window.open(url, '_blank', 'noopener,noreferrer');
+      const win = window.open(url, '_blank', 'noopener,noreferrer');
+      if (!win) {
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `Preview_${nameToRender.replace(/[^a-zA-Z0-9_-]+/g, '_')}_Certificate.pdf`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
+      window.setTimeout(() => URL.revokeObjectURL(url), 15000);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not open PDF preview.');
     } finally {
@@ -200,16 +215,24 @@ export function CertificateManagerPanel({
     }
   };
 
-  const handleIssueCertificates = async (sendEmail: boolean) => {
-    if (selectedIds.size === 0) {
+  const issueForTargets = async (
+    targetIds: number[],
+    sendEmail: boolean,
+    singleStudent?: PresentStudentRow,
+  ) => {
+    if (targetIds.length === 0) {
       setError('Select at least one attended participant first.');
       return;
     }
-    setIssuing(true);
+    if (singleStudent) {
+      setIssuingStudentId(singleStudent.eligibleStudentId);
+    } else {
+      setIssuing(true);
+    }
     setError(null);
     setNotice(null);
     try {
-      // Save latest layout adjustments right before issuing
+      // Save latest preset placement adjustments right before issuing
       await apiRequest(`/api/admin/events/${eventId}/certificate/layout`, {
         method: 'PUT',
         body: JSON.stringify(layout),
@@ -220,24 +243,46 @@ export function CertificateManagerPanel({
         skippedNonAttended: number;
         emailedCount: number;
         emailFailedCount: number;
+        emailErrorSample?: string | null;
       }>(`/api/admin/events/${eventId}/certificate/issue`, {
         method: 'POST',
         body: JSON.stringify({
-          eligibleStudentIds: Array.from(selectedIds),
+          eligibleStudentIds: targetIds,
           sendEmail,
         }),
       });
-      setNotice(
-        `Issued ${res.issuedCount} certificate(s) for "${eventTitle}". ${
-          sendEmail ? `Emailed: ${res.emailedCount} (Failed: ${res.emailFailedCount}).` : ''
-        }`,
-      );
+
+      const baseMsg = singleStudent
+        ? `Certificate for "${singleStudent.studentName}" generated with the saved preset location.`
+        : `Issued ${res.issuedCount} certificate(s) for "${eventTitle}" using the saved preset location (each participant's name placed automatically).`;
+
+      if (sendEmail && res.emailFailedCount > 0) {
+        setError(
+          `Portal certificates saved (${res.issuedCount}), but ${res.emailFailedCount} email(s) failed to deliver via SMTP${
+            res.emailErrorSample ? `: ${res.emailErrorSample}` : '.'
+          } Participants can still download them inside the app.`,
+        );
+      } else {
+        setNotice(
+          sendEmail
+            ? `${baseMsg} Sent notice & PDF email to ${res.emailedCount} participant(s).`
+            : `${baseMsg} Available now inside participants' CampusPulse portal.`,
+        );
+      }
       onUpdated();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to issue certificates.');
     } finally {
       setIssuing(false);
+      setIssuingStudentId(null);
     }
+  };
+
+  const handleIssueCertificates = async (sendEmail: boolean, sendAll = false) => {
+    const targets = sendAll
+      ? presentStudents.map((s) => s.eligibleStudentId)
+      : Array.from(selectedIds);
+    await issueForTargets(targets, sendEmail);
   };
 
   const handleImageClickPosition = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -357,15 +402,67 @@ export function CertificateManagerPanel({
               </button>
 
               <div>
-                <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                  Sample Preview Name
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-[11px] font-medium text-slate-700">
+                    Preview Participant Name
+                  </label>
+                  {presentStudents.length > 0 && (
+                    <select
+                      aria-label="Preview real participant name"
+                      value={
+                        presentStudents.some((p) => p.studentName === sampleName) ? sampleName : ''
+                      }
+                      onChange={(e) => {
+                        if (e.target.value) setSampleName(e.target.value);
+                      }}
+                      className="text-[11px] px-1.5 py-0.5 bg-white border border-slate-300 rounded max-w-[140px]"
+                    >
+                      <option value="">Pick attended...</option>
+                      {presentStudents.map((p) => (
+                        <option key={p.eligibleStudentId} value={p.studentName}>
+                          {p.studentName}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
                 <input
                   type="text"
                   value={sampleName}
                   onChange={(e) => setSampleName(e.target.value)}
                   className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded"
                 />
+              </div>
+
+              <div>
+                <span className="block text-[11px] font-medium text-slate-700 mb-1">
+                  Preset Location Snap
+                </span>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {[
+                    { label: 'Upper', yPct: 36 },
+                    { label: 'Center', yPct: 47 },
+                    { label: 'Lower', yPct: 58 },
+                  ].map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() =>
+                        setLayout((prev) => ({
+                          ...prev,
+                          xPct: 12,
+                          widthPct: 76,
+                          yPct: preset.yPct,
+                          align: 'center',
+                          detectedBy: 'manual',
+                        }))
+                      }
+                      className="px-2 py-1 text-[11px] font-medium bg-white border border-slate-300 hover:bg-slate-100 rounded text-slate-700"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-2.5 text-[11px]">
@@ -519,23 +616,39 @@ export function CertificateManagerPanel({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={!previewImgUrl || issuing || selectedIds.size === 0}
-              onClick={() => void handleIssueCertificates(false)}
+              disabled={!previewImgUrl || issuing || issuingStudentId !== null || selectedIds.size === 0}
+              onClick={() => void handleIssueCertificates(false, false)}
               className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg disabled:opacity-50"
             >
-              Issue to Portal Only
+              Portal Only ({selectedIds.size})
             </button>
+            {selectedIds.size > 0 && selectedIds.size < presentStudents.length && (
+              <button
+                type="button"
+                disabled={!previewImgUrl || issuing || issuingStudentId !== null}
+                onClick={() => void handleIssueCertificates(true, false)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-800 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-lg disabled:opacity-50"
+              >
+                <Mail className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Send Selected ({selectedIds.size})</span>
+              </button>
+            )}
             <button
               type="button"
-              disabled={!previewImgUrl || issuing || selectedIds.size === 0}
-              onClick={() => void handleIssueCertificates(true)}
+              disabled={
+                !previewImgUrl ||
+                issuing ||
+                issuingStudentId !== null ||
+                presentStudents.length === 0
+              }
+              onClick={() => void handleIssueCertificates(true, true)}
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg disabled:opacity-50"
             >
               <Mail className="w-3.5 h-3.5" aria-hidden="true" />
               <span>
                 {issuing
                   ? 'Generating & Sending...'
-                  : `Issue & Email PDF (${selectedIds.size})`}
+                  : `Send to All (${presentStudents.length})`}
               </span>
             </button>
           </div>
@@ -569,11 +682,13 @@ export function CertificateManagerPanel({
                   <th className="py-2.5 px-4 font-medium">Email</th>
                   <th className="py-2.5 px-4 font-medium">Certificate Status</th>
                   <th className="py-2.5 px-4 font-medium">Certificate ID</th>
+                  <th className="py-2.5 px-4 font-medium text-right">Individual Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {presentStudents.map((st) => {
                   const cert = certByStudentId.get(st.eligibleStudentId);
+                  const rowBusy = issuingStudentId === st.eligibleStudentId;
                   return (
                     <tr key={st.eligibleStudentId} className="hover:bg-slate-50/70">
                       <td className="py-2.5 px-4">
@@ -593,15 +708,47 @@ export function CertificateManagerPanel({
                       <td className="py-2.5 px-4 text-slate-600">{st.email}</td>
                       <td className="py-2.5 px-4">
                         {cert ? (
-                          <span className="text-emerald-700 font-semibold">
-                            Issued {cert.emailedAt ? `· Emailed (${cert.deliveryMode})` : '· Portal'}
-                          </span>
+                          <div>
+                            <span className="text-emerald-700 font-semibold">
+                              Issued{' '}
+                              {cert.emailedAt
+                                ? `· Emailed (${cert.deliveryMode})`
+                                : cert.emailError
+                                  ? '· Portal Ready (Email Failed)'
+                                  : '· Portal'}
+                            </span>
+                            {cert.emailError && (
+                              <div className="text-[11px] text-red-600 mt-0.5 max-w-xs truncate" title={cert.emailError}>
+                                {cert.emailError}
+                              </div>
+                            )}
+                          </div>
                         ) : (
                           <span className="text-slate-500">Ready to issue</span>
                         )}
                       </td>
                       <td className="py-2.5 px-4 font-mono text-slate-600">
                         {cert?.certificateNumber || '—'}
+                      </td>
+                      <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={!previewImgUrl || previewingPdf}
+                            onClick={() => void handlePreviewPdf(st.studentName)}
+                            className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded disabled:opacity-40"
+                          >
+                            Preview PDF
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!previewImgUrl || issuing || rowBusy}
+                            onClick={() => void issueForTargets([st.eligibleStudentId], true, st)}
+                            className="px-2.5 py-1 text-[11px] font-medium text-white bg-blue-700 hover:bg-blue-800 rounded disabled:opacity-40"
+                          >
+                            {rowBusy ? 'Sending...' : cert ? 'Resend Mail' : 'Send Individual'}
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );

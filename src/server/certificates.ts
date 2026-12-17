@@ -57,6 +57,18 @@ function hexToPdfRgb(hex: string) {
   );
 }
 
+export function sanitizeCertificateText(raw: string): string {
+  return String(raw || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u2013\u2014]/g, '-')
+    .replace(/[^\x20-\x7E\xA0-\xFF]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function buildCertificateNumber(eventId: number, eligibleStudentId: number): string {
   const hash = crypto
     .createHash('sha256')
@@ -96,7 +108,7 @@ export async function generateCertificatePdfBuffer(input: {
   const boldFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
   const regularFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
 
-  const nameText = input.recipientName.trim() || 'Participant';
+  const nameText = sanitizeCertificateText(input.recipientName) || 'Participant';
   const boxLeft = (layout.xPct / 100) * imgWidth;
   const boxWidth = Math.max(40, (layout.widthPct / 100) * imgWidth);
   const boxCenterFromTop = ((layout.yPct + layout.heightPct / 2) / 100) * imgHeight;
@@ -116,7 +128,7 @@ export async function generateCertificatePdfBuffer(input: {
   }
 
   drawX = Math.max(12, Math.min(imgWidth - finalWidth - 12, drawX));
-  const drawY = Math.max(12, imgHeight - boxCenterFromTop - fontSize * 0.32);
+  const drawY = Math.max(12, imgHeight - boxCenterFromTop - fontSize * 0.35);
 
   page.drawText(nameText, {
     x: drawX,
@@ -128,7 +140,7 @@ export async function generateCertificatePdfBuffer(input: {
 
   // Subtle verification serial at bottom-right margin
   const serialFontSize = Math.max(8, Math.round(9 * (imgWidth / 1000)));
-  const serialText = `Certificate ID: ${input.certificateNumber}`;
+  const serialText = `Certificate ID: ${sanitizeCertificateText(input.certificateNumber)}`;
   const serialWidth = regularFont.widthOfTextAtSize(serialText, serialFontSize);
   page.drawText(serialText, {
     x: Math.max(12, imgWidth - serialWidth - 18),

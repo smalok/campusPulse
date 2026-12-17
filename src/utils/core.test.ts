@@ -25,7 +25,9 @@ import {
   hashPassword,
   isConfiguredAdminEmail,
   parseCookies,
+  signCertificateDownloadToken,
   signSessionToken,
+  verifyCertificateDownloadToken,
   verifyPassword,
   verifySessionToken,
 } from '../server/auth';
@@ -44,6 +46,7 @@ import {
   buildCertificateNumber,
   generateCertificatePdfBuffer,
   parseCertificateTemplateDataUrl,
+  sanitizeCertificateText,
 } from '../server/certificates';
 
 test('Haversine distance calculates near-zero for identical coordinates and accurate offset', () => {
@@ -510,12 +513,28 @@ test('Certificate layout clamping, custom question parsing, and PNG->PDF generat
 
   const pdfBuffer = await generateCertificatePdfBuffer({
     templateDataUrl: pngDataUrl,
-    recipientName: 'Aarav Nair',
+    recipientName: 'José\u2019s – Hack\u200B',
     certificateNumber: certNum,
     layout: parsedLayout,
   });
   assert.equal(pdfBuffer.subarray(0, 5).toString('utf8'), '%PDF-');
   assert.ok(pdfBuffer.length > 500);
+
+  assert.equal(sanitizeCertificateText('  José\u2019s – Hack\u200B  '), "Jose's - Hack");
+
+  const dlToken = signCertificateDownloadToken({
+    eventId: 12,
+    eligibleStudentId: 34,
+    email: 'AARAV@college.edu',
+    certificateNumber: certNum,
+  });
+  const dlClaims = verifyCertificateDownloadToken(dlToken);
+  assert.ok(dlClaims);
+  assert.equal(dlClaims.eventId, 12);
+  assert.equal(dlClaims.eligibleStudentId, 34);
+  assert.equal(dlClaims.email, 'aarav@college.edu');
+  assert.equal(verifyCertificateDownloadToken(`${dlToken}tampered`), null);
+  assert.equal(verifyCertificateDownloadToken('invalid-token'), null);
 
   assert.throws(() => parseCertificateTemplateDataUrl('data:image/png;base64,not-a-png'));
 });

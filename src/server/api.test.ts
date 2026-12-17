@@ -1607,21 +1607,54 @@ test('Hackathon workflows: pre-uploaded signup claim, signup policy toggle, cust
   assert.equal(previewBuf.subarray(0, 5).toString('utf8'), '%PDF-');
 
   // Issue certificates (only Aarav is PRESENT; Rahul + Meena + Second Invited are skipped!)
+  // Sending email (INTERNAL_OUTBOX when SMTP unset) creates a NOTICE email log containing direct PDF download URL
   const issueRes = await apiJson<{
     issuedCount: number;
     skippedNonAttended: number;
-    certificates: Array<{ recipientEmail: string }>;
+    emailedCount: number;
+    certificates: Array<{ recipientEmail: string; certificateNumber: string }>;
   }>(`/api/admin/events/${hackId}/certificate/issue`, {
     method: 'POST',
     token: adminToken,
-    body: { sendEmail: false },
+    body: { sendEmail: true },
   });
   assert.equal(issueRes.status, 200);
   assert.equal(issueRes.data.issuedCount, 1);
   assert.equal(issueRes.data.skippedNonAttended, 3);
+  assert.equal(issueRes.data.emailedCount, 1);
   assert.equal(issueRes.data.certificates[0].recipientEmail, 'aarav@college.edu');
 
-  // Attended Aarav downloads certificate PDF; non-attended Rahul is rejected (403)
+  // Verify Aarav immediately receives certificate inside /api/student/events (even before window closes)
+  // AND inside myEmails notice inbox with a working signed /api/certificates/download?token=... link
+  const aaravPortal = await apiJson<{
+    eligibleEvents: Array<{
+      id: number;
+      certificateIssued: { certificateNumber: string } | null;
+    }>;
+    myEmails: Array<{ emailType: string; eventId: number | null; body: string }>;
+  }>('/api/student/events', { token: aaravToken });
+  assert.equal(aaravPortal.status, 200);
+  const aaravHackEvent = aaravPortal.data.eligibleEvents.find((e) => e.id === hackId);
+  assert.ok(aaravHackEvent);
+  assert.ok(aaravHackEvent.certificateIssued);
+  const certNotice = aaravPortal.data.myEmails.find(
+    (m) => m.emailType === 'CERTIFICATE' && m.eventId === hackId,
+  );
+  assert.ok(certNotice);
+  const signedLinkMatch = certNotice.body.match(/\/api\/certificates\/download\?token=[^\s]+/);
+  assert.ok(signedLinkMatch, 'Expected direct PDF download link inside certification notice mail');
+
+  // Clicking the direct PDF download link inside the notice email works without extra login cookies
+  const signedPdfRes = await fetch(`${baseUrl}${signedLinkMatch[0]}`);
+  assert.equal(signedPdfRes.status, 200);
+  assert.match(signedPdfRes.headers.get('content-type') || '', /application\/pdf/);
+  const signedPdfBuf = Buffer.from(await signedPdfRes.arrayBuffer());
+  assert.equal(signedPdfBuf.subarray(0, 5).toString('utf8'), '%PDF-');
+
+  const tamperedSignedRes = await fetch(`${baseUrl}/api/certificates/download?token=cpcert.fake.sig`);
+  assert.equal(tamperedSignedRes.status, 403);
+
+  // Attended Aarav downloads certificate PDF via student endpoint; non-attended Rahul is rejected (403)
   const aaravCertRes = await fetch(`${baseUrl}/api/student/events/${hackId}/certificate`, {
     headers: { Authorization: `Bearer ${aaravToken}` },
   });

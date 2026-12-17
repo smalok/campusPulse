@@ -175,6 +175,72 @@ export function verifySessionToken(token: string): SessionPayload | null {
   }
 }
 
+export interface CertificateDownloadPayload {
+  eventId: number;
+  eligibleStudentId: number;
+  email: string;
+  certificateNumber: string;
+  exp: number;
+}
+
+const CERTIFICATE_LINK_TTL_MS = 1000 * 60 * 60 * 24 * 180; // 180 days
+
+export function signCertificateDownloadToken(input: {
+  eventId: number;
+  eligibleStudentId: number;
+  email: string;
+  certificateNumber: string;
+}): string {
+  const payload: CertificateDownloadPayload = {
+    eventId: input.eventId,
+    eligibleStudentId: input.eligibleStudentId,
+    email: input.email.trim().toLowerCase(),
+    certificateNumber: input.certificateNumber,
+    exp: Date.now() + CERTIFICATE_LINK_TTL_MS,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const signature = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(`cert-dl:${encoded}`)
+    .digest('base64url');
+  return `cpcert.${encoded}.${signature}`;
+}
+
+export function verifyCertificateDownloadToken(token: string): CertificateDownloadPayload | null {
+  if (!token || !token.startsWith('cpcert.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [, encoded, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(`cert-dl:${encoded}`)
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(encoded, 'base64url').toString('utf8'),
+    ) as CertificateDownloadPayload;
+    if (
+      !parsed.exp ||
+      parsed.exp < Date.now() ||
+      !Number.isInteger(parsed.eventId) ||
+      !Number.isInteger(parsed.eligibleStudentId) ||
+      !parsed.email
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 export async function linkPendingRecordsToUser(
   userId: number,
   normalizedEmail: string,

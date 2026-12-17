@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
 import { rateLimit } from 'express-rate-limit';
 import multer from 'multer';
-import { and, asc, desc, eq, gte, inArray, ne } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, ne, sql } from 'drizzle-orm';
 import Papa from 'papaparse';
 import { db } from '../db/index.ts';
 import {
@@ -2840,7 +2840,7 @@ export function createApiRouter(): Router {
 
   router.get('/student/events', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
-      const studentEmail = req.authUser!.email.toLowerCase();
+      const studentEmail = req.authUser!.email.trim().toLowerCase();
 
       const allEvents = await db.select().from(events).orderBy(desc(events.attendanceOpenAt));
       const allSessions = await db
@@ -2857,12 +2857,12 @@ export function createApiRouter(): Router {
       const myEligibleRows = await db
         .select()
         .from(eventEligibleStudents)
-        .where(eq(eventEligibleStudents.email, studentEmail));
+        .where(sql`lower(${eventEligibleStudents.email}) = ${studentEmail}`);
 
       const myRegistrations = await db
         .select()
         .from(eventRegistrations)
-        .where(eq(eventRegistrations.email, studentEmail));
+        .where(sql`lower(${eventRegistrations.email}) = ${studentEmail}`);
       const registrationByEventId = new Map(myRegistrations.map((r) => [r.eventId, r]));
 
       const eligibleByEventId = new Map(myEligibleRows.map((r) => [r.eventId, r]));
@@ -2912,7 +2912,7 @@ export function createApiRouter(): Router {
       const myEmails = await db
         .select()
         .from(emailLogs)
-        .where(eq(emailLogs.recipientEmail, studentEmail))
+        .where(sql`lower(${emailLogs.recipientEmail}) = ${studentEmail}`)
         .orderBy(desc(emailLogs.createdAt))
         .limit(50);
 
