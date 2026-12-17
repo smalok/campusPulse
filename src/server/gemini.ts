@@ -1,5 +1,8 @@
 import type { CertificateNameLayout } from '../types/index.ts';
-import { normalizeCertificateLayout } from '../utils/attendance.ts';
+import {
+  certificateLayoutFromGeminiBox,
+  normalizeCertificateLayout,
+} from '../utils/attendance.ts';
 
 export interface EmailDraftRequest {
   purpose: 'REMINDER' | 'ABSENTEE_NOTIFICATION';
@@ -194,7 +197,7 @@ export async function detectCertificateNameSlotWithGemini(input: {
   let lastError: unknown = null;
 
   const instruction =
-    'Analyze this certificate template image and locate the blank line or blank space meant for printing the participant full name (usually right after "This is to certify that", "Presented to", or "Awarded to"). Return percentages (0-100) relative to the full image dimensions: xPct (left edge X%), yPct (top edge Y% of the name text box), widthPct (width%), heightPct (height%), plus ideal fontSize (for a 1000px wide image, typically 32-56), colorHex (#RRGGBB contrasting with the background and matching the certificate theme), and align ("center", "left", or "right").';
+    'Locate the exact bounding box of the blank line or placeholder text (such as "[ Participant Name ]" or blank line after "Awarded to" / "This is to certify that") where the participant full name belongs on this certificate. Return standard 0-1000 normalized bounding box coordinates: ymin, xmin, ymax, xmax (integers 0-1000), plus ideal fontSize (32-56 at 1000px width), colorHex (#RRGGBB matching certificate ink), and align ("center", "left", or "right").';
 
   for (const model of GEMINI_CANDIDATE_MODELS) {
     try {
@@ -219,15 +222,15 @@ export async function detectCertificateNameSlotWithGemini(input: {
           responseSchema: {
             type: Type.OBJECT,
             properties: {
-              xPct: { type: Type.NUMBER },
-              yPct: { type: Type.NUMBER },
-              widthPct: { type: Type.NUMBER },
-              heightPct: { type: Type.NUMBER },
+              ymin: { type: Type.NUMBER },
+              xmin: { type: Type.NUMBER },
+              ymax: { type: Type.NUMBER },
+              xmax: { type: Type.NUMBER },
               fontSize: { type: Type.NUMBER },
               colorHex: { type: Type.STRING },
               align: { type: Type.STRING },
             },
-            required: ['xPct', 'yPct', 'widthPct', 'heightPct', 'fontSize', 'colorHex', 'align'],
+            required: ['ymin', 'xmin', 'ymax', 'xmax', 'fontSize', 'colorHex', 'align'],
           },
         },
       });
@@ -237,11 +240,43 @@ export async function detectCertificateNameSlotWithGemini(input: {
         throw new Error('Gemini returned an empty response while analyzing certificate template.');
       }
 
-      const parsed = JSON.parse(rawText) as Partial<CertificateNameLayout>;
-      const layout = normalizeCertificateLayout({
-        ...parsed,
-        detectedBy: 'gemini',
-      });
+      const parsed = JSON.parse(rawText) as {
+        ymin?: number;
+        xmin?: number;
+        ymax?: number;
+        xmax?: number;
+        xPct?: number;
+        yPct?: number;
+        widthPct?: number;
+        heightPct?: number;
+        fontSize?: number;
+        colorHex?: string;
+        align?: string;
+      };
+      const layout =
+        parsed.ymin !== undefined &&
+        parsed.xmin !== undefined &&
+        parsed.ymax !== undefined &&
+        parsed.xmax !== undefined
+          ? certificateLayoutFromGeminiBox({
+              ymin: Number(parsed.ymin),
+              xmin: Number(parsed.xmin),
+              ymax: Number(parsed.ymax),
+              xmax: Number(parsed.xmax),
+              fontSize: parsed.fontSize,
+              colorHex: parsed.colorHex,
+              align: parsed.align,
+            })
+          : normalizeCertificateLayout({
+              xPct: parsed.xPct,
+              yPct: parsed.yPct,
+              widthPct: parsed.widthPct,
+              heightPct: parsed.heightPct,
+              fontSize: parsed.fontSize,
+              colorHex: parsed.colorHex,
+              align: parsed.align === 'left' || parsed.align === 'right' ? parsed.align : 'center',
+              detectedBy: 'gemini',
+            });
       return { layout, modelUsed: model };
     } catch (err) {
       lastError = err;

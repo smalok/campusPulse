@@ -170,20 +170,81 @@ export function normalizeCertificateLayout(
     if (!Number.isFinite(n)) return fallback;
     return Math.min(max, Math.max(min, Math.round(n * 10) / 10));
   };
+
+  // Vision models occasionally emit 0..1000 spatial units despite asking for percentages
+  const rawNums = [input?.xPct, input?.yPct, input?.widthPct, input?.heightPct]
+    .map((v) => Number(v))
+    .filter((n) => Number.isFinite(n));
+  const looksLikeThousandScale =
+    rawNums.some((n) => n > 100) && rawNums.every((n) => n >= 0 && n <= 1000);
+  const scale = looksLikeThousandScale ? 0.1 : 1;
+
   const rawHex = typeof input?.colorHex === 'string' ? input.colorHex.trim() : '';
   const colorHex = /^#[0-9a-fA-F]{6}$/.test(rawHex) ? rawHex.toUpperCase() : '#0F172A';
   const align = input?.align === 'left' || input?.align === 'right' ? input.align : 'center';
 
+  const scaledX = input?.xPct !== undefined ? Number(input.xPct) * scale : undefined;
+  const scaledY = input?.yPct !== undefined ? Number(input.yPct) * scale : undefined;
+  const scaledW = input?.widthPct !== undefined ? Number(input.widthPct) * scale : undefined;
+  const scaledH = input?.heightPct !== undefined ? Number(input.heightPct) * scale : undefined;
+
   return {
-    xPct: clamp(input?.xPct, 0, 90, DEFAULT_CERTIFICATE_LAYOUT.xPct),
-    yPct: clamp(input?.yPct, 0, 92, DEFAULT_CERTIFICATE_LAYOUT.yPct),
-    widthPct: clamp(input?.widthPct, 10, 100, DEFAULT_CERTIFICATE_LAYOUT.widthPct),
-    heightPct: clamp(input?.heightPct, 3, 40, DEFAULT_CERTIFICATE_LAYOUT.heightPct),
+    xPct: clamp(scaledX, 0, 90, DEFAULT_CERTIFICATE_LAYOUT.xPct),
+    yPct: clamp(scaledY, 0, 92, DEFAULT_CERTIFICATE_LAYOUT.yPct),
+    widthPct: clamp(scaledW, 10, 100, DEFAULT_CERTIFICATE_LAYOUT.widthPct),
+    heightPct: clamp(scaledH, 3, 40, DEFAULT_CERTIFICATE_LAYOUT.heightPct),
     fontSize: clamp(input?.fontSize, 14, 120, DEFAULT_CERTIFICATE_LAYOUT.fontSize),
     colorHex,
     align,
     detectedBy: input?.detectedBy === 'gemini' ? 'gemini' : 'manual',
   };
+}
+
+export function certificateLayoutFromGeminiBox(input: {
+  ymin: number;
+  xmin: number;
+  ymax: number;
+  xmax: number;
+  fontSize?: number;
+  colorHex?: string;
+  align?: string;
+}): CertificateNameLayout {
+  const vals = [input.ymin, input.xmin, input.ymax, input.xmax].map((v) => Number(v));
+  const useThousandScale = vals.every((v) => Number.isFinite(v)) && vals.some((v) => v > 100);
+  const divisor = useThousandScale ? 10 : 1;
+
+  const topPct = Math.max(2, Math.min(90, vals[0] / divisor));
+  const leftPct = Math.max(0, Math.min(90, vals[1] / divisor));
+  const bottomPct = Math.max(topPct + 4, Math.min(96, vals[2] / divisor));
+  const rightPct = Math.max(leftPct + 10, Math.min(100, vals[3] / divisor));
+
+  const rawWidth = rightPct - leftPct;
+  const heightPct = Math.max(5, Math.min(25, bottomPct - topPct));
+  const align: 'left' | 'center' | 'right' =
+    input.align === 'left' || input.align === 'right' ? input.align : 'center';
+
+  // Widen centered name boxes slightly so longer student names fit comfortably on one line
+  const centerX = leftPct + rawWidth / 2;
+  const widthPct =
+    align === 'center' ? Math.min(84, Math.max(54, rawWidth + 16)) : Math.max(40, rawWidth);
+  const xPct =
+    align === 'center' ? Math.max(2, Math.min(100 - widthPct, centerX - widthPct / 2)) : leftPct;
+
+  const estimatedFontSize = Math.round(Math.min(64, Math.max(26, heightPct * 5.6)));
+  const rawFont = Number(input.fontSize);
+  const fontSize =
+    Number.isFinite(rawFont) && rawFont >= 18 && rawFont <= 80 ? rawFont : estimatedFontSize;
+
+  return normalizeCertificateLayout({
+    xPct,
+    yPct: topPct,
+    widthPct,
+    heightPct,
+    fontSize,
+    colorHex: input.colorHex,
+    align,
+    detectedBy: 'gemini',
+  });
 }
 
 export function safeParseCertificateLayout(raw?: string | null): CertificateNameLayout {

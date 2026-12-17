@@ -54,6 +54,7 @@ import type { AdminAccountItem } from '../types/index.ts';
 import { generateEventAttendanceWorkbook, parseSpreadsheetBuffer } from './excel.ts';
 import { createHackathonRouter } from './hackathonRoutes.ts';
 import {
+  autoPrepareCertificateForPresentStudent,
   ensureEventSessions,
   ensureUnclaimedUsersForRoster,
   getStudentSignupPolicy,
@@ -2758,7 +2759,27 @@ export function createApiRouter(): Router {
           `Modified ${enrollment.studentName} (${enrollment.email}) from ${previousStatus} to ${status}: ${trimmedReason}`,
         );
 
-        res.json({ updated: true, previousStatus, newStatus: status });
+        let certificateAutoPrepared = false;
+        if (status === 'PRESENT') {
+          try {
+            const prep = await autoPrepareCertificateForPresentStudent({
+              eventId,
+              enrollment,
+              actorUserId: req.authUser!.id,
+              ev,
+            });
+            certificateAutoPrepared = prep.prepared;
+          } catch (prepErr) {
+            console.error('Auto-prepare certificate after override failed:', prepErr);
+          }
+        }
+
+        res.json({
+          updated: true,
+          previousStatus,
+          newStatus: status,
+          certificateAutoPrepared,
+        });
       } catch (error) {
         console.error('Attendance override failed:', error);
         res.status(500).json({ error: 'Failed to record attendance modification.' });
@@ -3540,10 +3561,24 @@ export function createApiRouter(): Router {
           reason: `${targetSession?.label || 'Session 1'}: ${validation.verificationNote}`,
         });
 
+        let certificateAutoPrepared = false;
+        try {
+          const prep = await autoPrepareCertificateForPresentStudent({
+            eventId,
+            enrollment,
+            actorUserId: ev.createdByUserId,
+            ev,
+          });
+          certificateAutoPrepared = prep.prepared;
+        } catch (prepErr) {
+          console.error('Auto-prepare certificate after check-in failed:', prepErr);
+        }
+
         res.status(201).json({
           record: saved,
           sessionId: targetSession?.id ?? null,
           distanceMeters: validation.distanceMeters,
+          certificateAutoPrepared,
           message: `Attendance marked PRESENT for ${targetSession?.label || 'this session'} (${Math.round(validation.distanceMeters)}m from ${ev.locationName}).`,
         });
       } catch (error) {

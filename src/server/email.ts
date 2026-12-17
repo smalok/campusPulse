@@ -49,6 +49,16 @@ export interface ResolvedMailer {
   transporter: Transporter;
 }
 
+function buildSmtpTransportOptions(pool?: boolean) {
+  const isVercel = Boolean(process.env['VERCEL']);
+  return {
+    connectionTimeout: isVercel ? 4000 : 8000,
+    greetingTimeout: isVercel ? 4000 : 8000,
+    socketTimeout: isVercel ? 5000 : 10000,
+    ...(pool && !isVercel ? { pool: true, maxConnections: 3, maxMessages: 100 } : {}),
+  };
+}
+
 export async function resolveMailer(options: { pool?: boolean } = {}): Promise<ResolvedMailer | null> {
   try {
     const dbRows = await db.select().from(mailSettings).limit(1);
@@ -68,10 +78,7 @@ export async function resolveMailer(options: { pool?: boolean } = {}): Promise<R
           host: row.smtpHost,
           port,
           secure: port === 465,
-          connectionTimeout: 8000,
-          greetingTimeout: 8000,
-          socketTimeout: 10000,
-          ...(options.pool && !process.env['VERCEL'] ? { pool: true, maxConnections: 3, maxMessages: 100 } : {}),
+          ...buildSmtpTransportOptions(options.pool),
           auth: { user: row.smtpUser, pass },
         }),
       };
@@ -98,10 +105,7 @@ export async function resolveMailer(options: { pool?: boolean } = {}): Promise<R
       host,
       port,
       secure: port === 465,
-      connectionTimeout: 8000,
-      greetingTimeout: 8000,
-      socketTimeout: 10000,
-      ...(options.pool && !process.env['VERCEL'] ? { pool: true, maxConnections: 3, maxMessages: 100 } : {}),
+      ...buildSmtpTransportOptions(options.pool),
       auth: { user, pass },
     }),
   };

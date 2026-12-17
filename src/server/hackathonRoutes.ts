@@ -34,7 +34,11 @@ import {
 } from './certificates.ts';
 import { resolveMailer, sendCertificateEmail } from './email.ts';
 import { detectCertificateNameSlotWithGemini } from './gemini.ts';
-import { logAudit, parsePositiveInt } from './hackathonHelpers.ts';
+import {
+  autoPrepareCertificatesForEvent,
+  logAudit,
+  parsePositiveInt,
+} from './hackathonHelpers.ts';
 
 function getAppUrl(req: Request): string {
   const configured = process.env['APP_URL']?.trim().replace(/\/+$/, '');
@@ -748,6 +752,12 @@ export function createHackathonRouter(): Router {
           `Uploaded ${parsed.mime} certificate template (${Math.round(parsed.buffer.length / 1024)} KB).`,
         );
 
+        try {
+          await autoPrepareCertificatesForEvent(eventId, req.authUser!.id);
+        } catch (prepErr) {
+          console.error('Auto-prepare certificates after template upload failed:', prepErr);
+        }
+
         res.json({
           saved: true,
           mime: parsed.mime,
@@ -789,6 +799,12 @@ export function createHackathonRouter(): Router {
         if (!updated) {
           res.status(404).json({ error: 'Event not found.' });
           return;
+        }
+
+        try {
+          await autoPrepareCertificatesForEvent(eventId, req.authUser!.id);
+        } catch (prepErr) {
+          console.error('Auto-prepare certificates after layout save failed:', prepErr);
         }
 
         res.json({ layout: normalized });
@@ -835,6 +851,12 @@ export function createHackathonRouter(): Router {
             updatedAt: new Date(),
           })
           .where(eq(events.id, eventId));
+
+        try {
+          await autoPrepareCertificatesForEvent(eventId, req.authUser!.id);
+        } catch (prepErr) {
+          console.error('Auto-prepare certificates after slot detection failed:', prepErr);
+        }
 
         res.json(result);
       } catch (error) {
@@ -910,10 +932,14 @@ export function createHackathonRouter(): Router {
         const {
           eligibleStudentIds,
           sendEmail = true,
+          onlyUnsent,
+          allowResend = false,
           layout: submittedLayout,
         } = (req.body || {}) as {
           eligibleStudentIds?: number[];
           sendEmail?: boolean;
+          onlyUnsent?: boolean;
+          allowResend?: boolean;
           layout?: Partial<CertificateNameLayout>;
         };
 
@@ -946,6 +972,23 @@ export function createHackathonRouter(): Router {
           return;
         }
 
+        const existingCerts = await db
+          .select()
+          .from(eventCertificates)
+          .where(eq(eventCertificates.eventId, eventId));
+        const existingByStudentId = new Map(existingCerts.map((c) => [c.eligibleStudentId, c]));
+
+        // "Send to All" (no explicit IDs) skips already-sent recipients by default unless allowResend=true
+        const shouldSkipAlreadySent =
+          Boolean(sendEmail) &&
+          !allowResend &&
+          (onlyUnsent === true || targetSet === null);
+
+        const targetsToProcess = shouldSkipAlreadySent
+          ? attendedTargets.filter((s) => !existingByStudentId.get(s.id)?.emailedAt)
+          : attendedTargets;
+        const skippedAlreadySent = attendedTargets.length - targetsToProcess.length;
+
         const layout = submittedLayout
           ? normalizeCertificateLayout(submittedLayout)
           : safeParseCertificateLayout(ev.certificateNameLayoutJson);
@@ -960,6 +1003,19 @@ export function createHackathonRouter(): Router {
             .where(eq(events.id, eventId));
         }
 
+        if (targetsToProcess.length === 0) {
+          res.json({
+            issuedCount: 0,
+            skippedNonAttended,
+            skippedAlreadySent,
+            emailedCount: 0,
+            emailFailedCount: 0,
+            emailErrorSample: null,
+            certificates: [],
+          });
+          return;
+        }
+
         const appUrl = getAppUrl(req);
         const issuedMap = new Map<number, typeof eventCertificates.$inferSelect>();
         const pdfJobs: Array<{
@@ -969,9 +1025,9 @@ export function createHackathonRouter(): Router {
           pdfBuffer: Buffer;
         }> = [];
 
-        // Step 1: Render personalized PDFs and immediately persist all Portal certificates
+        // Step 1: Render personalized PDFs and persist all Portal certificates (marking active sends as 'SENDING')
         // before attempting SMTP delivery so network/SMTP hiccups can never block portal issuance.
-        for (const student of attendedTargets) {
+        for (const student of targetsToProcess) {
           const certificateNumber = buildCertificateNumber(eventId, student.id);
           const normalizedEmail = student.email.trim().toLowerCase();
           const pdfBuffer = await generateCertificatePdfBuffer({
@@ -992,7 +1048,7 @@ export function createHackathonRouter(): Router {
               certificateNumber,
               issuedByUserId: req.authUser!.id,
               issuedAt: new Date(),
-              deliveryMode: sendEmail ? 'INTERNAL_OUTBOX' : 'PORTAL_ONLY',
+              deliveryMode: sendEmail ? 'SENDING' : 'PORTAL_ONLY',
             })
             .onConflictDoUpdate({
               target: [eventCertificates.eventId, eventCertificates.eligibleStudentId],
@@ -1002,6 +1058,7 @@ export function createHackathonRouter(): Router {
                 recipientEmail: normalizedEmail,
                 issuedByUserId: req.authUser!.id,
                 issuedAt: new Date(),
+                ...(sendEmail ? { deliveryMode: 'SENDING', emailError: null } : {}),
               },
             })
             .returning();
@@ -1025,8 +1082,9 @@ export function createHackathonRouter(): Router {
               const chunk = pdfJobs.slice(i, i + CHUNK_SIZE);
               await Promise.all(
                 chunk.map(async (job) => {
+                  const prevCert = existingByStudentId.get(job.student.id);
                   let deliveryMode: 'SMTP' | 'INTERNAL_OUTBOX' = 'INTERNAL_OUTBOX';
-                  let emailedAt: Date | null = null;
+                  let emailedAt: Date | null = prevCert?.emailedAt ?? null;
                   let emailError: string | null = null;
 
                   try {
@@ -1096,12 +1154,13 @@ export function createHackathonRouter(): Router {
           'CERTIFICATES_ISSUED',
           'event',
           eventId,
-          `Issued ${issuedRows.length} certificates to attended participants (skipped ${skippedNonAttended} non-attended). Emailed: ${emailedCount}.`,
+          `Issued ${issuedRows.length} certificates to attended participants (skipped ${skippedNonAttended} non-attended, ${skippedAlreadySent} already sent). Emailed: ${emailedCount}.`,
         );
 
         res.json({
           issuedCount: issuedRows.length,
           skippedNonAttended,
+          skippedAlreadySent,
           emailedCount,
           emailFailedCount,
           emailErrorSample,

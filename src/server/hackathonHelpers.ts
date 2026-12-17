@@ -1,13 +1,17 @@
 import crypto from 'node:crypto';
-import { asc, eq, inArray } from 'drizzle-orm';
+import { and, asc, eq, inArray } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   appSettings,
+  attendanceRecords,
   attendanceSessions,
   auditLogs,
+  eventCertificates,
+  eventEligibleStudents,
   events,
   users,
 } from '../db/schema.ts';
+import { buildCertificateNumber, generateCertificatePdfBuffer } from './certificates.ts';
 import type {
   CertificateNameLayout,
   CustomRegistrationField,
@@ -481,4 +485,130 @@ export function serializeWindowForSession(session: typeof attendanceSessions.$in
     attendanceOpenAt: session.opensAt,
     attendanceCloseAt: session.closesAt,
   });
+}
+
+/**
+ * Automatically replaces the participant's name at the saved sample-name placement and stores
+ * their personalized portal certificate when marked PRESENT in any attendance slot.
+ * Never re-sends or overwrites delivery metadata if already emailed by an admin.
+ */
+export async function autoPrepareCertificateForPresentStudent(input: {
+  eventId: number;
+  enrollment: {
+    id: number;
+    userId: number | null;
+    studentName: string;
+    email: string;
+  };
+  actorUserId?: number | null;
+  ev?: typeof events.$inferSelect | null;
+}): Promise<{
+  prepared: boolean;
+  alreadySent: boolean;
+  certificate: typeof eventCertificates.$inferSelect | null;
+}> {
+  const ev =
+    input.ev ??
+    (await db.select().from(events).where(eq(events.id, input.eventId)).limit(1))[0];
+  if (!ev || !ev.certificateTemplateDataUrl) {
+    return { prepared: false, alreadySent: false, certificate: null };
+  }
+
+  const [existing] = await db
+    .select()
+    .from(eventCertificates)
+    .where(
+      and(
+        eq(eventCertificates.eventId, input.eventId),
+        eq(eventCertificates.eligibleStudentId, input.enrollment.id),
+      ),
+    )
+    .limit(1);
+
+  // If the admin has already sent it, preserve sent state and do not trigger again
+  if (existing?.emailedAt) {
+    return { prepared: false, alreadySent: true, certificate: existing };
+  }
+
+  const layout = safeParseCertificateLayout(ev.certificateNameLayoutJson);
+  const certificateNumber = buildCertificateNumber(input.eventId, input.enrollment.id);
+  const normalizedEmail = input.enrollment.email.trim().toLowerCase();
+
+  await generateCertificatePdfBuffer({
+    templateDataUrl: ev.certificateTemplateDataUrl,
+    recipientName: input.enrollment.studentName,
+    certificateNumber,
+    layout,
+  });
+
+  const [saved] = await db
+    .insert(eventCertificates)
+    .values({
+      eventId: input.eventId,
+      eligibleStudentId: input.enrollment.id,
+      userId: input.enrollment.userId,
+      recipientName: input.enrollment.studentName,
+      recipientEmail: normalizedEmail,
+      certificateNumber,
+      issuedByUserId: input.actorUserId ?? ev.createdByUserId ?? null,
+      issuedAt: new Date(),
+      deliveryMode: 'PORTAL_ONLY',
+      emailedAt: null,
+      emailError: null,
+    })
+    .onConflictDoUpdate({
+      target: [eventCertificates.eventId, eventCertificates.eligibleStudentId],
+      set: {
+        userId: input.enrollment.userId,
+        recipientName: input.enrollment.studentName,
+        recipientEmail: normalizedEmail,
+        issuedAt: new Date(),
+      },
+    })
+    .returning();
+
+  return { prepared: true, alreadySent: false, certificate: saved ?? null };
+}
+
+/**
+ * Prepares personalized portal certificates for any PRESENT participant who has not been sent yet
+ * whenever the event template or placement coordinates are saved/updated.
+ */
+export async function autoPrepareCertificatesForEvent(
+  eventId: number,
+  actorUserId?: number | null,
+): Promise<number> {
+  const [ev] = await db.select().from(events).where(eq(events.id, eventId)).limit(1);
+  if (!ev || !ev.certificateTemplateDataUrl) {
+    return 0;
+  }
+
+  const presentRows = await db
+    .select({ eligibleStudentId: attendanceRecords.eligibleStudentId })
+    .from(attendanceRecords)
+    .where(and(eq(attendanceRecords.eventId, eventId), eq(attendanceRecords.status, 'PRESENT')));
+  const presentIds = Array.from(new Set(presentRows.map((r) => r.eligibleStudentId)));
+  if (presentIds.length === 0) return 0;
+
+  const eligiblePresent = await db
+    .select()
+    .from(eventEligibleStudents)
+    .where(
+      and(
+        eq(eventEligibleStudents.eventId, eventId),
+        inArray(eventEligibleStudents.id, presentIds),
+      ),
+    );
+
+  let preparedCount = 0;
+  for (const st of eligiblePresent) {
+    const res = await autoPrepareCertificateForPresentStudent({
+      eventId,
+      enrollment: st,
+      actorUserId,
+      ev,
+    });
+    if (res.prepared) preparedCount++;
+  }
+  return preparedCount;
 }

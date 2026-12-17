@@ -17,7 +17,73 @@ interface CertificateManagerPanelProps {
   presentStudents: PresentStudentRow[];
   totalEligibleCount: number;
   certificates: EventCertificateItem[];
-  onUpdated: () => void;
+  onUpdated: () => void | Promise<void>;
+}
+
+interface RowCertificateUiState {
+  statusLabel: string;
+  detailLabel: string | null;
+  statusClass: string;
+  buttonText: string;
+  buttonClass: string;
+  buttonDisabled: boolean;
+  tooltip?: string;
+}
+
+function getRowCertificateUiState(
+  cert: EventCertificateItem | undefined,
+  isSending: boolean,
+  canIssue: boolean,
+): RowCertificateUiState {
+  if (isSending || cert?.deliveryMode === 'SENDING') {
+    return {
+      statusLabel: 'Sending...',
+      detailLabel: 'Generating PDF & delivering notice',
+      statusClass: 'text-blue-700 font-semibold',
+      buttonText: 'Sending...',
+      buttonClass: 'text-white bg-blue-500 cursor-wait',
+      buttonDisabled: true,
+    };
+  }
+  if (cert?.emailedAt) {
+    return {
+      statusLabel: 'Sent Successfully',
+      detailLabel: cert.deliveryMode === 'SMTP' ? 'Email + Portal PDF' : 'Portal Notice PDF',
+      statusClass: 'text-emerald-700 font-semibold',
+      buttonText: 'Sent Successfully (Resend)',
+      buttonClass: 'text-emerald-800 bg-emerald-50 border border-emerald-300 hover:bg-emerald-100',
+      buttonDisabled: !canIssue,
+      tooltip: 'Already sent. Click to send individually again.',
+    };
+  }
+  if (cert?.emailError) {
+    return {
+      statusLabel: 'Send Failed',
+      detailLabel: 'Portal PDF ready · Email error',
+      statusClass: 'text-red-700 font-semibold',
+      buttonText: 'Retry Send',
+      buttonClass: 'text-white bg-red-600 hover:bg-red-700',
+      buttonDisabled: !canIssue,
+    };
+  }
+  if (cert) {
+    return {
+      statusLabel: 'Name Placed · Ready to Send',
+      detailLabel: 'Auto-generated from placement',
+      statusClass: 'text-indigo-700 font-semibold',
+      buttonText: 'Send Individual',
+      buttonClass: 'text-white bg-blue-700 hover:bg-blue-800',
+      buttonDisabled: !canIssue,
+    };
+  }
+  return {
+    statusLabel: 'Ready to issue',
+    detailLabel: null,
+    statusClass: 'text-slate-500',
+    buttonText: 'Send Individual',
+    buttonClass: 'text-white bg-blue-700 hover:bg-blue-800',
+    buttonDisabled: !canIssue,
+  };
 }
 
 export function CertificateManagerPanel({
@@ -42,7 +108,9 @@ export function CertificateManagerPanel({
   const [detecting, setDetecting] = useState(false);
   const [savingLayout, setSavingLayout] = useState(false);
   const [issuing, setIssuing] = useState(false);
-  const [issuingStudentId, setIssuingStudentId] = useState<number | null>(null);
+  const [bulkSendMode, setBulkSendMode] = useState<'ALL' | 'SELECTED' | 'PORTAL' | null>(null);
+  const [sendingIds, setSendingIds] = useState<Set<number>>(() => new Set());
+  const [optimisticCerts, setOptimisticCerts] = useState<Record<number, EventCertificateItem>>({});
   const [previewingPdf, setPreviewingPdf] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -58,6 +126,10 @@ export function CertificateManagerPanel({
   }, [templateDataUrl]);
 
   useEffect(() => {
+    setOptimisticCerts({});
+  }, [certificates]);
+
+  useEffect(() => {
     const nextKey = JSON.stringify(savedLayout ?? null);
     if (nextKey !== lastServerLayoutKeyRef.current) {
       lastServerLayoutKeyRef.current = nextKey;
@@ -67,18 +139,35 @@ export function CertificateManagerPanel({
     }
   }, [savedLayout]);
 
+  const certByStudentId = useMemo(() => {
+    const map = new Map<number, EventCertificateItem>();
+    for (const c of certificates) {
+      map.set(c.eligibleStudentId, c);
+    }
+    for (const c of Object.values(optimisticCerts)) {
+      map.set(c.eligibleStudentId, c);
+    }
+    return map;
+  }, [certificates, optimisticCerts]);
+
   useEffect(() => {
     const currentIds = new Set(presentStudents.map((p) => p.eligibleStudentId));
     if (!initializedSelectionRef.current) {
       initializedSelectionRef.current = true;
       knownStudentIdsRef.current = currentIds;
-      setSelectedIds(new Set(currentIds));
+      const unsentIds = presentStudents
+        .filter((p) => !certByStudentId.get(p.eligibleStudentId)?.emailedAt)
+        .map((p) => p.eligibleStudentId);
+      setSelectedIds(new Set(unsentIds.length > 0 ? unsentIds : currentIds));
     } else {
       setSelectedIds((prev) => {
         const next = new Set<number>();
         for (const id of currentIds) {
-          // Preserve explicit user choice for previously known IDs; auto-select newly checked-in students
-          if (prev.has(id) || !knownStudentIdsRef.current.has(id)) {
+          // Preserve explicit user choice for known IDs; auto-select newly checked-in unsent students
+          if (
+            prev.has(id) ||
+            (!knownStudentIdsRef.current.has(id) && !certByStudentId.get(id)?.emailedAt)
+          ) {
             next.add(id);
           }
         }
@@ -90,7 +179,7 @@ export function CertificateManagerPanel({
     if (presentStudents.length > 0 && sampleName === 'Rahul Sharma') {
       setSampleName(presentStudents[0].studentName);
     }
-  }, [presentStudents, sampleName]);
+  }, [presentStudents, sampleName, certByStudentId]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -112,9 +201,14 @@ export function CertificateManagerPanel({
     };
   }, [previewImgUrl]);
 
-  const certByStudentId = useMemo(
-    () => new Map(certificates.map((c) => [c.eligibleStudentId, c])),
-    [certificates],
+  const unsentPresentStudents = useMemo(
+    () => presentStudents.filter((p) => !certByStudentId.get(p.eligibleStudentId)?.emailedAt),
+    [presentStudents, certByStudentId],
+  );
+
+  const selectedUnsentIds = useMemo(
+    () => Array.from(selectedIds).filter((id) => !certByStudentId.get(id)?.emailedAt),
+    [selectedIds, certByStudentId],
   );
 
   const prepareTemplateDataUrl = (file: File): Promise<string> =>
@@ -291,68 +385,131 @@ export function CertificateManagerPanel({
   const issueForTargets = async (
     targetIds: number[],
     sendEmail: boolean,
-    singleStudent?: PresentStudentRow,
+    options: {
+      singleStudent?: PresentStudentRow;
+      bulkMode?: 'ALL' | 'SELECTED' | 'PORTAL';
+      onlyUnsent?: boolean;
+      allowResend?: boolean;
+    } = {},
   ) => {
     if (targetIds.length === 0) {
-      setError('Select at least one attended participant first.');
+      setError(
+        options.bulkMode === 'ALL' || options.bulkMode === 'SELECTED'
+          ? 'All eligible attended participants have already received their certificates.'
+          : 'Select at least one attended participant first.',
+      );
       return;
     }
-    if (singleStudent) {
-      setIssuingStudentId(singleStudent.eligibleStudentId);
-    } else {
+
+    setSendingIds((prev) => {
+      const next = new Set(prev);
+      for (const id of targetIds) next.add(id);
+      return next;
+    });
+    if (!options.singleStudent) {
       setIssuing(true);
+      setBulkSendMode(options.bulkMode ?? null);
     }
     setError(null);
     setNotice(null);
+
     try {
       const res = await apiRequest<{
         issuedCount: number;
         skippedNonAttended: number;
+        skippedAlreadySent?: number;
         emailedCount: number;
         emailFailedCount: number;
         emailErrorSample?: string | null;
+        certificates?: EventCertificateItem[];
       }>(`/api/admin/events/${eventId}/certificate/issue`, {
         method: 'POST',
         body: JSON.stringify({
-          eligibleStudentIds: targetIds,
+          eligibleStudentIds: options.bulkMode === 'ALL' ? undefined : targetIds,
           sendEmail,
+          onlyUnsent: options.onlyUnsent ?? false,
+          allowResend: options.allowResend ?? false,
           layout,
         }),
       });
       layoutDirtyRef.current = false;
       lastServerLayoutKeyRef.current = JSON.stringify(layout);
 
-      const baseMsg = singleStudent
-        ? `Certificate for "${singleStudent.studentName}" generated with the saved preset location.`
-        : `Issued ${res.issuedCount} certificate(s) for "${eventTitle}" using the saved preset location (each participant's name placed automatically).`;
+      if (res.certificates && res.certificates.length > 0) {
+        setOptimisticCerts((prev) => {
+          const next = { ...prev };
+          for (const cert of res.certificates || []) {
+            next[cert.eligibleStudentId] = cert;
+          }
+          return next;
+        });
+      }
 
-      if (sendEmail && res.emailFailedCount > 0) {
-        setError(
-          `Portal certificates saved (${res.issuedCount}), but ${res.emailFailedCount} email(s) failed to deliver via SMTP${
-            res.emailErrorSample ? `: ${res.emailErrorSample}` : '.'
-          } Participants can still download them inside the app.`,
+      await Promise.resolve(onUpdated());
+
+      if (sendEmail && res.issuedCount === 0 && (res.skippedAlreadySent ?? 0) > 0) {
+        setNotice(
+          `Skipped ${res.skippedAlreadySent} participant(s) who already received their certificate. Use individual row buttons to resend if needed.`,
         );
       } else {
-        setNotice(
-          sendEmail
-            ? `${baseMsg} Sent notice & PDF email to ${res.emailedCount} participant(s).`
-            : `${baseMsg} Available now inside participants' CampusPulse portal.`,
-        );
+        const baseMsg = options.singleStudent
+          ? `Certificate for "${options.singleStudent.studentName}" generated using the saved placement.`
+          : `Issued ${res.issuedCount} certificate(s) for "${eventTitle}" with automatic name placement.`;
+        const skipSuffix =
+          (res.skippedAlreadySent ?? 0) > 0
+            ? ` (Skipped ${res.skippedAlreadySent} already sent.)`
+            : '';
+
+        if (sendEmail && res.emailFailedCount > 0) {
+          setError(
+            `Portal certificates saved (${res.issuedCount}), but ${res.emailFailedCount} email(s) failed via SMTP${
+              res.emailErrorSample ? `: ${res.emailErrorSample}` : '.'
+            } Participants can still download them inside the app.`,
+          );
+        } else {
+          setNotice(
+            sendEmail
+              ? `${baseMsg} Sent successfully to ${res.emailedCount} participant(s).${skipSuffix}`
+              : `${baseMsg} Available now inside participants' CampusPulse portal.`,
+          );
+        }
       }
-      onUpdated();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to issue certificates.');
     } finally {
+      setSendingIds((prev) => {
+        const next = new Set(prev);
+        for (const id of targetIds) next.delete(id);
+        return next;
+      });
       setIssuing(false);
-      setIssuingStudentId(null);
+      setBulkSendMode(null);
     }
   };
 
-  const handleIssueCertificates = async (sendEmail: boolean, sendAll = false) => {
-    const targets = sendAll
-      ? presentStudents.map((s) => s.eligibleStudentId)
-      : Array.from(selectedIds);
-    await issueForTargets(targets, sendEmail);
+  const handleIssueCertificates = async (
+    sendEmail: boolean,
+    mode: 'ALL' | 'SELECTED' | 'PORTAL',
+  ) => {
+    if (mode === 'ALL') {
+      await issueForTargets(
+        unsentPresentStudents.map((s) => s.eligibleStudentId),
+        sendEmail,
+        { bulkMode: 'ALL', onlyUnsent: true },
+      );
+      return;
+    }
+    if (mode === 'SELECTED') {
+      await issueForTargets(selectedUnsentIds, sendEmail, {
+        bulkMode: 'SELECTED',
+        onlyUnsent: true,
+      });
+      return;
+    }
+    await issueForTargets(Array.from(selectedIds), false, {
+      bulkMode: 'PORTAL',
+      allowResend: true,
+    });
   };
 
   const handleImageClickPosition = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -708,21 +865,37 @@ export function CertificateManagerPanel({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={!previewImgUrl || issuing || issuingStudentId !== null || selectedIds.size === 0}
-              onClick={() => void handleIssueCertificates(false, false)}
+              disabled={!previewImgUrl || issuing || sendingIds.size > 0 || selectedIds.size === 0}
+              onClick={() => void handleIssueCertificates(false, 'PORTAL')}
               className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg disabled:opacity-50"
             >
-              Portal Only ({selectedIds.size})
+              {issuing && bulkSendMode === 'PORTAL' ? 'Updating...' : `Portal Only (${selectedIds.size})`}
             </button>
             {selectedIds.size > 0 && selectedIds.size < presentStudents.length && (
               <button
                 type="button"
-                disabled={!previewImgUrl || issuing || issuingStudentId !== null}
-                onClick={() => void handleIssueCertificates(true, false)}
+                disabled={
+                  !previewImgUrl ||
+                  issuing ||
+                  sendingIds.size > 0 ||
+                  selectedUnsentIds.length === 0
+                }
+                title={
+                  selectedUnsentIds.length === 0
+                    ? 'Selected participant(s) have already been sent. Use their individual row button to resend.'
+                    : undefined
+                }
+                onClick={() => void handleIssueCertificates(true, 'SELECTED')}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-800 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-lg disabled:opacity-50"
               >
                 <Mail className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Send Selected ({selectedIds.size})</span>
+                <span>
+                  {issuing && bulkSendMode === 'SELECTED'
+                    ? 'Sending...'
+                    : selectedUnsentIds.length === 0
+                      ? 'Selected Already Sent'
+                      : `Send Selected (${selectedUnsentIds.length})`}
+                </span>
               </button>
             )}
             <button
@@ -730,21 +903,44 @@ export function CertificateManagerPanel({
               disabled={
                 !previewImgUrl ||
                 issuing ||
-                issuingStudentId !== null ||
-                presentStudents.length === 0
+                sendingIds.size > 0 ||
+                presentStudents.length === 0 ||
+                unsentPresentStudents.length === 0
               }
-              onClick={() => void handleIssueCertificates(true, true)}
+              title={
+                presentStudents.length > 0 && unsentPresentStudents.length === 0
+                  ? 'All attended participants already received their certificates. Use individual row buttons to resend.'
+                  : undefined
+              }
+              onClick={() => void handleIssueCertificates(true, 'ALL')}
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg disabled:opacity-50"
             >
               <Mail className="w-3.5 h-3.5" aria-hidden="true" />
               <span>
-                {issuing
-                  ? 'Generating & Sending...'
-                  : `Send to All (${presentStudents.length})`}
+                {issuing && bulkSendMode === 'ALL'
+                  ? 'Sending...'
+                  : presentStudents.length > 0 && unsentPresentStudents.length === 0
+                    ? 'All Sent Successfully'
+                    : `Send to All (${unsentPresentStudents.length})`}
               </span>
             </button>
           </div>
         </div>
+
+        {(error || notice) && (
+          <div className="px-5 pt-3 space-y-2">
+            {error && (
+              <div role="alert" className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3.5 py-2">
+                {error}
+              </div>
+            )}
+            {notice && (
+              <div className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3.5 py-2">
+                {notice}
+              </div>
+            )}
+          </div>
+        )}
 
         {presentStudents.length === 0 ? (
           <div className="p-8 text-center text-sm text-slate-500">
@@ -780,7 +976,12 @@ export function CertificateManagerPanel({
               <tbody className="divide-y divide-slate-100">
                 {presentStudents.map((st) => {
                   const cert = certByStudentId.get(st.eligibleStudentId);
-                  const rowBusy = issuingStudentId === st.eligibleStudentId;
+                  const isSending = sendingIds.has(st.eligibleStudentId);
+                  const ui = getRowCertificateUiState(
+                    cert,
+                    isSending,
+                    Boolean(previewImgUrl && !issuing),
+                  );
                   return (
                     <tr key={st.eligibleStudentId} className="hover:bg-slate-50/70">
                       <td className="py-2.5 px-4">
@@ -799,25 +1000,22 @@ export function CertificateManagerPanel({
                       <td className="py-2.5 px-4 font-medium text-slate-900">{st.studentName}</td>
                       <td className="py-2.5 px-4 text-slate-600">{st.email}</td>
                       <td className="py-2.5 px-4">
-                        {cert ? (
-                          <div>
-                            <span className="text-emerald-700 font-semibold">
-                              Issued{' '}
-                              {cert.emailedAt
-                                ? `· Emailed (${cert.deliveryMode})`
-                                : cert.emailError
-                                  ? '· Portal Ready (Email Failed)'
-                                  : '· Portal'}
+                        <div>
+                          <span className={ui.statusClass}>{ui.statusLabel}</span>
+                          {ui.detailLabel && (
+                            <span className="text-[11px] text-slate-500 ml-1.5">
+                              · {ui.detailLabel}
                             </span>
-                            {cert.emailError && (
-                              <div className="text-[11px] text-red-600 mt-0.5 max-w-xs truncate" title={cert.emailError}>
-                                {cert.emailError}
-                              </div>
-                            )}
-                          </div>
-                        ) : (
-                          <span className="text-slate-500">Ready to issue</span>
-                        )}
+                          )}
+                          {cert?.emailError && !isSending && (
+                            <div
+                              className="text-[11px] text-red-600 mt-0.5 max-w-xs truncate"
+                              title={cert.emailError}
+                            >
+                              {cert.emailError}
+                            </div>
+                          )}
+                        </div>
                       </td>
                       <td className="py-2.5 px-4 font-mono text-slate-600">
                         {cert?.certificateNumber || '—'}
@@ -834,11 +1032,17 @@ export function CertificateManagerPanel({
                           </button>
                           <button
                             type="button"
-                            disabled={!previewImgUrl || issuing || rowBusy}
-                            onClick={() => void issueForTargets([st.eligibleStudentId], true, st)}
-                            className="px-2.5 py-1 text-[11px] font-medium text-white bg-blue-700 hover:bg-blue-800 rounded disabled:opacity-40"
+                            disabled={ui.buttonDisabled}
+                            title={ui.tooltip}
+                            onClick={() =>
+                              void issueForTargets([st.eligibleStudentId], true, {
+                                singleStudent: st,
+                                allowResend: true,
+                              })
+                            }
+                            className={`px-2.5 py-1 text-[11px] font-medium rounded disabled:opacity-50 ${ui.buttonClass}`}
                           >
-                            {rowBusy ? 'Sending...' : cert ? 'Resend Mail' : 'Send Individual'}
+                            {ui.buttonText}
                           </button>
                         </div>
                       </td>

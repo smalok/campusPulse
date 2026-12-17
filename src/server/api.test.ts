@@ -1809,25 +1809,112 @@ test('Hackathon workflows: pre-uploaded signup claim, signup policy toggle, cust
   assert.equal(afterInlineLayout.data.event.certificateNameLayout?.yPct, 52);
   assert.equal(afterInlineLayout.data.event.certificateNameLayout?.fontSize, 32);
 
-  // Override Rahul to PRESENT and issue certificates to all PRESENT attendees at once with email delivery
-  const overrideRahulRes = await apiJson<{ updated: boolean; newStatus: string }>(
-    `/api/admin/events/${hackId}/students/${rahulStudent.id}/attendance-override`,
-    {
-      method: 'POST',
-      token: adminToken,
-      body: {
-        status: 'PRESENT',
-        reason: 'Verified hackathon attendance offline',
-      },
+  // Override Rahul to PRESENT -> automatically prepares his certificate using saved placement without sending email yet
+  const overrideRahulRes = await apiJson<{
+    updated: boolean;
+    newStatus: string;
+    certificateAutoPrepared: boolean;
+  }>(`/api/admin/events/${hackId}/students/${rahulStudent.id}/attendance-override`, {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      status: 'PRESENT',
+      reason: 'Verified hackathon attendance offline',
     },
-  );
+  });
   assert.equal(overrideRahulRes.status, 200);
   assert.equal(overrideRahulRes.data.updated, true);
   assert.equal(overrideRahulRes.data.newStatus, 'PRESENT');
+  assert.equal(overrideRahulRes.data.certificateAutoPrepared, true);
 
+  // Wait-free check: Rahul already has an auto-prepared PORTAL_ONLY certificate before Send to All runs
+  const rahulPreBulkPortal = await apiJson<{
+    eligibleEvents: Array<{
+      id: number;
+      certificateIssued: { certificateNumber: string; emailedAt: string | null } | null;
+    }>;
+  }>('/api/student/events', { token: rahulToken });
+  assert.equal(rahulPreBulkPortal.status, 200);
+  const rahulPreCert = rahulPreBulkPortal.data.eligibleEvents.find((e) => e.id === hackId)?.certificateIssued;
+  assert.ok(rahulPreCert);
+  assert.equal(rahulPreCert.emailedAt, null);
+
+  // "Send to All" skips Aarav (already emailed earlier) and emails ONLY Rahul
   const batchIssueRes = await apiJson<{
     issuedCount: number;
     skippedNonAttended: number;
+    skippedAlreadySent: number;
+    emailedCount: number;
+    certificates: Array<{ recipientEmail: string }>;
+  }>(`/api/admin/events/${hackId}/certificate/issue`, {
+    method: 'POST',
+    token: adminToken,
+    body: { sendEmail: true, onlyUnsent: true },
+  });
+  assert.equal(batchIssueRes.status, 200);
+  assert.equal(batchIssueRes.data.issuedCount, 1);
+  assert.equal(batchIssueRes.data.skippedAlreadySent, 1);
+  assert.equal(batchIssueRes.data.emailedCount, 1);
+  assert.equal(batchIssueRes.data.certificates[0].recipientEmail, 'rahul@college.edu');
+
+  // Repeating "Send to All" skips everyone cleanly when all PRESENT attendees already received certificates
+  const repeatAllRes = await apiJson<{
+    issuedCount: number;
+    skippedAlreadySent: number;
+    emailedCount: number;
+  }>(`/api/admin/events/${hackId}/certificate/issue`, {
+    method: 'POST',
+    token: adminToken,
+    body: { sendEmail: true, onlyUnsent: true },
+  });
+  assert.equal(repeatAllRes.status, 200);
+  assert.equal(repeatAllRes.data.issuedCount, 0);
+  assert.equal(repeatAllRes.data.skippedAlreadySent, 2);
+  assert.equal(repeatAllRes.data.emailedCount, 0);
+
+  // Individual resend explicitly sends to Aarav again when requested
+  const individualResendRes = await apiJson<{
+    issuedCount: number;
+    emailedCount: number;
+  }>(`/api/admin/events/${hackId}/certificate/issue`, {
+    method: 'POST',
+    token: adminToken,
+    body: { eligibleStudentIds: [aaravStudent.id], sendEmail: true, allowResend: true },
+  });
+  assert.equal(individualResendRes.status, 200);
+  assert.equal(individualResendRes.data.issuedCount, 1);
+  assert.equal(individualResendRes.data.emailedCount, 1);
+
+  // Slot attendance check-in by Meena in a newly raised round auto-prepares ONLY her certificate without resending others
+  const raiseRound3 = await apiJson<{ session: { id: number } }>(
+    `/api/admin/events/${hackId}/attendance-sessions`,
+    {
+      method: 'POST',
+      token: adminToken,
+      body: { label: 'Round 3 Live Check', durationMinutes: 20 },
+    },
+  );
+  assert.equal(raiseRound3.status, 201);
+  const meenaCheckinRes = await apiJson<{
+    record: { status: string };
+    certificateAutoPrepared: boolean;
+  }>(`/api/student/events/${hackId}/attendance`, {
+    method: 'POST',
+    token: invitedClaim.data.token,
+    body: {
+      sessionId: raiseRound3.data.session.id,
+      latitude: 13.0108,
+      longitude: 80.2354,
+      accuracyMeters: 10,
+    },
+  });
+  assert.equal(meenaCheckinRes.status, 201);
+  assert.equal(meenaCheckinRes.data.record.status, 'PRESENT');
+  assert.equal(meenaCheckinRes.data.certificateAutoPrepared, true);
+
+  const meenaBulkSend = await apiJson<{
+    issuedCount: number;
+    skippedAlreadySent: number;
     emailedCount: number;
     certificates: Array<{ recipientEmail: string }>;
   }>(`/api/admin/events/${hackId}/certificate/issue`, {
@@ -1835,10 +1922,11 @@ test('Hackathon workflows: pre-uploaded signup claim, signup policy toggle, cust
     token: adminToken,
     body: { sendEmail: true },
   });
-  assert.equal(batchIssueRes.status, 200);
-  assert.equal(batchIssueRes.data.issuedCount, 2);
-  assert.equal(batchIssueRes.data.skippedNonAttended, 2);
-  assert.equal(batchIssueRes.data.emailedCount, 2);
+  assert.equal(meenaBulkSend.status, 200);
+  assert.equal(meenaBulkSend.data.issuedCount, 1);
+  assert.equal(meenaBulkSend.data.skippedAlreadySent, 2);
+  assert.equal(meenaBulkSend.data.emailedCount, 1);
+  assert.equal(meenaBulkSend.data.certificates[0].recipientEmail, 'invited.hacker@college.edu');
 
   const rahulUnlockedCertRes = await fetch(`${baseUrl}/api/student/events/${hackId}/certificate`, {
     headers: { Authorization: `Bearer ${rahulToken}` },

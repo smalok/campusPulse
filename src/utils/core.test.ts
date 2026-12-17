@@ -4,6 +4,7 @@ import ExcelJS from 'exceljs';
 import { calculateDistanceMeters, validateAttendanceGeofence } from './geo';
 import {
   buildAttendanceExcelFilename,
+  certificateLayoutFromGeminiBox,
   computeEventStats,
   getAttendanceWindowState,
   getEventLifecycleState,
@@ -483,6 +484,33 @@ test('Certificate layout clamping, custom question parsing, and PNG->PDF generat
   assert.ok(clamped.xPct >= 0 && clamped.yPct <= 92);
   assert.ok(clamped.widthPct <= 100 && clamped.fontSize <= 120);
   assert.equal(clamped.colorHex, '#0F172A');
+
+  // Verify 0..1000 Gemini spatial units normalize accurately rather than clamping to corner (90, 92)
+  const scaled = normalizeCertificateLayout({
+    xPct: 318,
+    yPct: 426,
+    widthPct: 371,
+    heightPct: 71,
+    detectedBy: 'gemini',
+  });
+  assert.equal(scaled.xPct, 31.8);
+  assert.equal(scaled.yPct, 42.6);
+  assert.equal(scaled.widthPct, 37.1);
+  assert.equal(scaled.heightPct, 7.1);
+
+  const geminiBox = certificateLayoutFromGeminiBox({
+    ymin: 426,
+    xmin: 318,
+    ymax: 497,
+    xmax: 689,
+    colorHex: '#182245',
+    align: 'center',
+  });
+  assert.equal(geminiBox.yPct, 42.6);
+  assert.ok(geminiBox.xPct >= 20 && geminiBox.xPct <= 26);
+  assert.ok(geminiBox.widthPct >= 50 && geminiBox.widthPct <= 60);
+  assert.equal(geminiBox.colorHex, '#182245');
+  assert.equal(geminiBox.detectedBy, 'gemini');
 
   const parsedLayout = safeParseCertificateLayout('{"xPct":20,"yPct":45,"align":"left"}');
   assert.equal(parsedLayout.xPct, 20);

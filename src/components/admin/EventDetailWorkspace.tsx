@@ -1183,7 +1183,7 @@ export function EventDetailWorkspace({
           presentStudents={data.presentStudents}
           totalEligibleCount={data.eligibleStudents.length}
           certificates={data.certificates}
-          onUpdated={() => void fetchEventDetail(true)}
+          onUpdated={() => fetchEventDetail(true)}
         />
       )}
 
