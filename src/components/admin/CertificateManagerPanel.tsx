@@ -48,31 +48,68 @@ export function CertificateManagerPanel({
   const [notice, setNotice] = useState<string | null>(null);
   const [previewBoxWidth, setPreviewBoxWidth] = useState(700);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const layoutDirtyRef = useRef(false);
+  const lastServerLayoutKeyRef = useRef<string>(JSON.stringify(savedLayout ?? null));
+  const initializedSelectionRef = useRef(false);
+  const knownStudentIdsRef = useRef<Set<number>>(new Set());
 
   useEffect(() => {
     setPreviewImgUrl(templateDataUrl ?? null);
   }, [templateDataUrl]);
 
   useEffect(() => {
-    if (savedLayout) setLayout(savedLayout);
+    const nextKey = JSON.stringify(savedLayout ?? null);
+    if (nextKey !== lastServerLayoutKeyRef.current) {
+      lastServerLayoutKeyRef.current = nextKey;
+      if (savedLayout && !layoutDirtyRef.current) {
+        setLayout(savedLayout);
+      }
+    }
   }, [savedLayout]);
 
   useEffect(() => {
-    setSelectedIds(new Set(presentStudents.map((p) => p.eligibleStudentId)));
+    const currentIds = new Set(presentStudents.map((p) => p.eligibleStudentId));
+    if (!initializedSelectionRef.current) {
+      initializedSelectionRef.current = true;
+      knownStudentIdsRef.current = currentIds;
+      setSelectedIds(new Set(currentIds));
+    } else {
+      setSelectedIds((prev) => {
+        const next = new Set<number>();
+        for (const id of currentIds) {
+          // Preserve explicit user choice for previously known IDs; auto-select newly checked-in students
+          if (prev.has(id) || !knownStudentIdsRef.current.has(id)) {
+            next.add(id);
+          }
+        }
+        return next;
+      });
+      knownStudentIdsRef.current = currentIds;
+    }
+
     if (presentStudents.length > 0 && sampleName === 'Rahul Sharma') {
       setSampleName(presentStudents[0].studentName);
     }
-  }, [presentStudents]);
+  }, [presentStudents, sampleName]);
 
   useEffect(() => {
+    const el = containerRef.current;
     const updateSize = () => {
-      if (containerRef.current) {
-        setPreviewBoxWidth(containerRef.current.clientWidth || 700);
+      if (el) {
+        setPreviewBoxWidth(el.clientWidth || 700);
       }
     };
     updateSize();
     window.addEventListener('resize', updateSize);
-    return () => window.removeEventListener('resize', updateSize);
+    let observer: ResizeObserver | null = null;
+    if (el && typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(updateSize);
+      observer.observe(el);
+    }
+    return () => {
+      window.removeEventListener('resize', updateSize);
+      observer?.disconnect();
+    };
   }, [previewImgUrl]);
 
   const certByStudentId = useMemo(
@@ -80,8 +117,42 @@ export function CertificateManagerPanel({
     [certificates],
   );
 
+  const prepareTemplateDataUrl = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('Could not read the selected image file.'));
+      reader.onload = () => {
+        const rawDataUrl = String(reader.result || '');
+        // Keep uploads comfortably below Vercel's 4.5 MB request body ceiling while preserving sharpness
+        if (file.size <= 1.3 * 1024 * 1024) {
+          resolve(rawDataUrl);
+          return;
+        }
+        const img = new Image();
+        img.onerror = () => resolve(rawDataUrl);
+        img.onload = () => {
+          const maxDim = 2000;
+          const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve(rawDataUrl);
+            return;
+          }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const compressed = canvas.toDataURL('image/jpeg', 0.9);
+          resolve(compressed.length < rawDataUrl.length ? compressed : rawDataUrl);
+        };
+        img.src = rawDataUrl;
+      };
+      reader.readAsDataURL(file);
+    });
+
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     setError(null);
     setNotice(null);
@@ -90,36 +161,34 @@ export function CertificateManagerPanel({
       setError('Please upload a PNG or JPG certificate template image.');
       return;
     }
-    if (file.size > 3 * 1024 * 1024) {
-      setError('Certificate template must be 3 MB or smaller.');
+    if (file.size > 10 * 1024 * 1024) {
+      setError('Certificate image file must be 10 MB or smaller.');
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const dataUrl = String(reader.result || '');
-      setUploading(true);
-      try {
-        const res = await apiRequest<{ layout: CertificateNameLayout }>(
-          `/api/admin/events/${eventId}/certificate/template`,
-          {
-            method: 'PUT',
-            body: JSON.stringify({ templateDataUrl: dataUrl, layout }),
-          },
-        );
-        setPreviewImgUrl(dataUrl);
-        setLayout(res.layout);
-        setNotice(
-          'Certificate template uploaded. Click "Auto-Detect Blank Space with Gemini" or click/adjust the box manually below.',
-        );
-        onUpdated();
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to upload template.');
-      } finally {
-        setUploading(false);
-      }
-    };
-    reader.readAsDataURL(file);
+    setUploading(true);
+    try {
+      const dataUrl = await prepareTemplateDataUrl(file);
+      const res = await apiRequest<{ layout: CertificateNameLayout }>(
+        `/api/admin/events/${eventId}/certificate/template`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ templateDataUrl: dataUrl, layout }),
+        },
+      );
+      layoutDirtyRef.current = false;
+      lastServerLayoutKeyRef.current = JSON.stringify(res.layout);
+      setPreviewImgUrl(dataUrl);
+      setLayout(res.layout);
+      setNotice(
+        'Certificate template uploaded. Click "Auto-Detect Name Slot with Gemini" or click/adjust the box manually below.',
+      );
+      onUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to upload template.');
+    } finally {
+      setUploading(false);
+    }
   };
 
   const handleDetectWithGemini = async () => {
@@ -134,6 +203,8 @@ export function CertificateManagerPanel({
           body: JSON.stringify({}),
         },
       );
+      layoutDirtyRef.current = false;
+      lastServerLayoutKeyRef.current = JSON.stringify(res.layout);
       setLayout(res.layout);
       setNotice(
         `Gemini (${res.modelUsed}) detected the name placement slot. Fine-tune with clicks or sliders if needed.`,
@@ -162,6 +233,8 @@ export function CertificateManagerPanel({
           body: JSON.stringify(layout),
         },
       );
+      layoutDirtyRef.current = false;
+      lastServerLayoutKeyRef.current = JSON.stringify(res.layout);
       setLayout(res.layout);
       setNotice('Certificate name placement saved.');
       onUpdated();
@@ -232,12 +305,6 @@ export function CertificateManagerPanel({
     setError(null);
     setNotice(null);
     try {
-      // Save latest preset placement adjustments right before issuing
-      await apiRequest(`/api/admin/events/${eventId}/certificate/layout`, {
-        method: 'PUT',
-        body: JSON.stringify(layout),
-      });
-
       const res = await apiRequest<{
         issuedCount: number;
         skippedNonAttended: number;
@@ -249,8 +316,11 @@ export function CertificateManagerPanel({
         body: JSON.stringify({
           eligibleStudentIds: targetIds,
           sendEmail,
+          layout,
         }),
       });
+      layoutDirtyRef.current = false;
+      lastServerLayoutKeyRef.current = JSON.stringify(layout);
 
       const baseMsg = singleStudent
         ? `Certificate for "${singleStudent.studentName}" generated with the saved preset location.`
@@ -293,12 +363,18 @@ export function CertificateManagerPanel({
     const clickYPct = ((e.clientY - rect.top) / rect.height) * 100;
     const newLeft = Math.max(0, Math.min(100 - layout.widthPct, clickXPct - layout.widthPct / 2));
     const newTop = Math.max(0, Math.min(100 - layout.heightPct, clickYPct - layout.heightPct / 2));
+    layoutDirtyRef.current = true;
     setLayout((prev) => ({
       ...prev,
       xPct: Math.round(newLeft * 10) / 10,
       yPct: Math.round(newTop * 10) / 10,
       detectedBy: 'manual',
     }));
+  };
+
+  const updateLayoutManual = (updater: (prev: CertificateNameLayout) => CertificateNameLayout) => {
+    layoutDirtyRef.current = true;
+    setLayout(updater);
   };
 
   const scaledPreviewFontPx = Math.max(10, layout.fontSize * (previewBoxWidth / 1000));
@@ -366,6 +442,11 @@ export function CertificateManagerPanel({
                 <img
                   src={previewImgUrl}
                   alt="Certificate template preview"
+                  onLoad={() => {
+                    if (containerRef.current) {
+                      setPreviewBoxWidth(containerRef.current.clientWidth || 700);
+                    }
+                  }}
                   className="w-full h-auto block pointer-events-none"
                 />
                 <div
@@ -448,7 +529,7 @@ export function CertificateManagerPanel({
                       key={preset.label}
                       type="button"
                       onClick={() =>
-                        setLayout((prev) => ({
+                        updateLayoutManual((prev) => ({
                           ...prev,
                           xPct: 12,
                           widthPct: 76,
@@ -477,7 +558,11 @@ export function CertificateManagerPanel({
                     step={0.5}
                     value={layout.xPct}
                     onChange={(e) =>
-                      setLayout({ ...layout, xPct: Number(e.target.value), detectedBy: 'manual' })
+                      updateLayoutManual((prev) => ({
+                        ...prev,
+                        xPct: Number(e.target.value),
+                        detectedBy: 'manual',
+                      }))
                     }
                     className="w-full"
                   />
@@ -493,7 +578,11 @@ export function CertificateManagerPanel({
                     step={0.5}
                     value={layout.yPct}
                     onChange={(e) =>
-                      setLayout({ ...layout, yPct: Number(e.target.value), detectedBy: 'manual' })
+                      updateLayoutManual((prev) => ({
+                        ...prev,
+                        yPct: Number(e.target.value),
+                        detectedBy: 'manual',
+                      }))
                     }
                     className="w-full"
                   />
@@ -509,11 +598,11 @@ export function CertificateManagerPanel({
                     step={1}
                     value={layout.widthPct}
                     onChange={(e) =>
-                      setLayout({
-                        ...layout,
+                      updateLayoutManual((prev) => ({
+                        ...prev,
                         widthPct: Number(e.target.value),
                         detectedBy: 'manual',
-                      })
+                      }))
                     }
                     className="w-full"
                   />
@@ -529,11 +618,11 @@ export function CertificateManagerPanel({
                     step={1}
                     value={layout.fontSize}
                     onChange={(e) =>
-                      setLayout({
-                        ...layout,
+                      updateLayoutManual((prev) => ({
+                        ...prev,
                         fontSize: Number(e.target.value),
                         detectedBy: 'manual',
-                      })
+                      }))
                     }
                     className="w-full"
                   />
@@ -549,7 +638,10 @@ export function CertificateManagerPanel({
                     type="color"
                     value={layout.colorHex}
                     onChange={(e) =>
-                      setLayout({ ...layout, colorHex: e.target.value.toUpperCase() })
+                      updateLayoutManual((prev) => ({
+                        ...prev,
+                        colorHex: e.target.value.toUpperCase(),
+                      }))
                     }
                     className="h-8 w-full border border-slate-300 rounded cursor-pointer"
                   />
@@ -561,10 +653,10 @@ export function CertificateManagerPanel({
                   <select
                     value={layout.align}
                     onChange={(e) =>
-                      setLayout({
-                        ...layout,
+                      updateLayoutManual((prev) => ({
+                        ...prev,
                         align: e.target.value as 'left' | 'center' | 'right',
-                      })
+                      }))
                     }
                     className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded"
                   >

@@ -32,12 +32,15 @@ import {
   generateCertificatePdfBuffer,
   parseCertificateTemplateDataUrl,
 } from './certificates.ts';
-import { resolveMailer, sendCertificateEmail, type ResolvedMailer } from './email.ts';
+import { resolveMailer, sendCertificateEmail } from './email.ts';
 import { detectCertificateNameSlotWithGemini } from './gemini.ts';
 import { logAudit, parsePositiveInt } from './hackathonHelpers.ts';
 
 function getAppUrl(req: Request): string {
-  if (process.env['APP_URL']) return process.env['APP_URL'].trim().replace(/\/+$/, '');
+  const configured = process.env['APP_URL']?.trim().replace(/\/+$/, '');
+  if (configured) {
+    return /^https?:\/\//i.test(configured) ? configured : `https://${configured}`;
+  }
   const rawProto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
   const proto = rawProto.split(',')[0].trim() || 'http';
   const rawHost = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:3000';
@@ -768,9 +771,10 @@ export function createHackathonRouter(): Router {
           res.status(400).json({ error: 'Invalid event ID.' });
           return;
         }
+        const body = req.body as Partial<CertificateNameLayout>;
         const normalized = normalizeCertificateLayout({
-          ...(req.body as Partial<CertificateNameLayout>),
-          detectedBy: 'manual',
+          ...body,
+          detectedBy: body?.detectedBy === 'gemini' ? 'gemini' : 'manual',
         });
 
         const [updated] = await db
@@ -903,9 +907,14 @@ export function createHackathonRouter(): Router {
           return;
         }
 
-        const { eligibleStudentIds, sendEmail = true } = req.body as {
+        const {
+          eligibleStudentIds,
+          sendEmail = true,
+          layout: submittedLayout,
+        } = (req.body || {}) as {
           eligibleStudentIds?: number[];
           sendEmail?: boolean;
+          layout?: Partial<CertificateNameLayout>;
         };
 
         const eligible = await db
@@ -937,98 +946,150 @@ export function createHackathonRouter(): Router {
           return;
         }
 
-        const layout = safeParseCertificateLayout(ev.certificateNameLayoutJson);
+        const layout = submittedLayout
+          ? normalizeCertificateLayout(submittedLayout)
+          : safeParseCertificateLayout(ev.certificateNameLayoutJson);
+
+        if (submittedLayout) {
+          await db
+            .update(events)
+            .set({
+              certificateNameLayoutJson: JSON.stringify(layout),
+              updatedAt: new Date(),
+            })
+            .where(eq(events.id, eventId));
+        }
+
         const appUrl = getAppUrl(req);
-        const issuedRows: Array<typeof eventCertificates.$inferSelect> = [];
+        const issuedMap = new Map<number, typeof eventCertificates.$inferSelect>();
+        const pdfJobs: Array<{
+          student: (typeof attendedTargets)[number];
+          certificateNumber: string;
+          normalizedEmail: string;
+          pdfBuffer: Buffer;
+        }> = [];
+
+        // Step 1: Render personalized PDFs and immediately persist all Portal certificates
+        // before attempting SMTP delivery so network/SMTP hiccups can never block portal issuance.
+        for (const student of attendedTargets) {
+          const certificateNumber = buildCertificateNumber(eventId, student.id);
+          const normalizedEmail = student.email.trim().toLowerCase();
+          const pdfBuffer = await generateCertificatePdfBuffer({
+            templateDataUrl: ev.certificateTemplateDataUrl,
+            recipientName: student.studentName,
+            certificateNumber,
+            layout,
+          });
+
+          const [saved] = await db
+            .insert(eventCertificates)
+            .values({
+              eventId,
+              eligibleStudentId: student.id,
+              userId: student.userId,
+              recipientName: student.studentName,
+              recipientEmail: normalizedEmail,
+              certificateNumber,
+              issuedByUserId: req.authUser!.id,
+              issuedAt: new Date(),
+              deliveryMode: sendEmail ? 'INTERNAL_OUTBOX' : 'PORTAL_ONLY',
+            })
+            .onConflictDoUpdate({
+              target: [eventCertificates.eventId, eventCertificates.eligibleStudentId],
+              set: {
+                userId: student.userId,
+                recipientName: student.studentName,
+                recipientEmail: normalizedEmail,
+                issuedByUserId: req.authUser!.id,
+                issuedAt: new Date(),
+              },
+            })
+            .returning();
+
+          if (saved) issuedMap.set(student.id, saved);
+          pdfJobs.push({ student, certificateNumber, normalizedEmail, pdfBuffer });
+        }
+
         let emailedCount = 0;
         let emailFailedCount = 0;
         let emailErrorSample: string | null = null;
 
-        let sharedMailer: ResolvedMailer | null = null;
-        if (sendEmail) {
-          sharedMailer = await resolveMailer({ pool: attendedTargets.length > 1 });
-        }
+        // Step 2: Dispatch individual emails + notices (bounded concurrency, timeout-protected)
+        if (sendEmail && pdfJobs.length > 0) {
+          const sharedMailer = await resolveMailer({
+            pool: pdfJobs.length > 1 && !process.env['VERCEL'],
+          });
+          try {
+            const CHUNK_SIZE = 4;
+            for (let i = 0; i < pdfJobs.length; i += CHUNK_SIZE) {
+              const chunk = pdfJobs.slice(i, i + CHUNK_SIZE);
+              await Promise.all(
+                chunk.map(async (job) => {
+                  let deliveryMode: 'SMTP' | 'INTERNAL_OUTBOX' = 'INTERNAL_OUTBOX';
+                  let emailedAt: Date | null = null;
+                  let emailError: string | null = null;
 
-        try {
-          for (const student of attendedTargets) {
-            const certificateNumber = buildCertificateNumber(eventId, student.id);
-            const normalizedEmail = student.email.trim().toLowerCase();
-            const pdfBuffer = await generateCertificatePdfBuffer({
-              templateDataUrl: ev.certificateTemplateDataUrl,
-              recipientName: student.studentName,
-              certificateNumber,
-              layout,
-            });
+                  try {
+                    const mailResult = await sendCertificateEmail({
+                      eventId,
+                      eligibleStudentId: job.student.id,
+                      recipientName: job.student.studentName,
+                      recipientEmail: job.normalizedEmail,
+                      eventTitle: ev.title,
+                      certificateNumber: job.certificateNumber,
+                      pdfBuffer: job.pdfBuffer,
+                      appUrl,
+                      createdByUserId: req.authUser!.id,
+                      mailer: sharedMailer,
+                    });
+                    deliveryMode = mailResult.deliveryMode;
+                    if (mailResult.status === 'SENT') {
+                      emailedAt = new Date();
+                      emailedCount++;
+                    } else {
+                      emailError = mailResult.errorMessage || 'SMTP delivery failed.';
+                      if (!emailErrorSample) emailErrorSample = emailError;
+                      emailFailedCount++;
+                    }
+                  } catch (err) {
+                    emailError = err instanceof Error ? err.message : 'Email delivery error.';
+                    if (!emailErrorSample) emailErrorSample = emailError;
+                    emailFailedCount++;
+                  }
 
-            let deliveryMode: 'SMTP' | 'INTERNAL_OUTBOX' | 'PORTAL_ONLY' = 'PORTAL_ONLY';
-            let emailedAt: Date | null = null;
-            let emailError: string | null = null;
+                  const [updatedCert] = await db
+                    .update(eventCertificates)
+                    .set({
+                      deliveryMode,
+                      emailedAt,
+                      emailError,
+                    })
+                    .where(
+                      and(
+                        eq(eventCertificates.eventId, eventId),
+                        eq(eventCertificates.eligibleStudentId, job.student.id),
+                      ),
+                    )
+                    .returning();
 
-            if (sendEmail) {
-              const mailResult = await sendCertificateEmail({
-                eventId,
-                eligibleStudentId: student.id,
-                recipientName: student.studentName,
-                recipientEmail: normalizedEmail,
-                eventTitle: ev.title,
-                certificateNumber,
-                pdfBuffer,
-                appUrl,
-                createdByUserId: req.authUser!.id,
-                mailer: sharedMailer,
-              });
-              deliveryMode = mailResult.deliveryMode;
-              if (mailResult.status === 'SENT') {
-                emailedAt = new Date();
-                emailedCount++;
-              } else {
-                emailError = mailResult.errorMessage;
-                if (!emailErrorSample && emailError) {
-                  emailErrorSample = emailError;
-                }
-                emailFailedCount++;
+                  if (updatedCert) {
+                    issuedMap.set(job.student.id, updatedCert);
+                  }
+                }),
+              );
+            }
+          } finally {
+            if (sharedMailer) {
+              try {
+                sharedMailer.transporter.close();
+              } catch {
+                // Ignore transport close errors
               }
             }
-
-            const [saved] = await db
-              .insert(eventCertificates)
-              .values({
-                eventId,
-                eligibleStudentId: student.id,
-                userId: student.userId,
-                recipientName: student.studentName,
-                recipientEmail: normalizedEmail,
-                certificateNumber,
-                issuedByUserId: req.authUser!.id,
-                issuedAt: new Date(),
-                emailedAt,
-                deliveryMode,
-                emailError,
-              })
-              .onConflictDoUpdate({
-                target: [eventCertificates.eventId, eventCertificates.eligibleStudentId],
-                set: {
-                  userId: student.userId,
-                  recipientName: student.studentName,
-                  recipientEmail: normalizedEmail,
-                  issuedByUserId: req.authUser!.id,
-                  issuedAt: new Date(),
-                  ...(sendEmail ? { emailedAt, deliveryMode, emailError } : {}),
-                },
-              })
-              .returning();
-
-            if (saved) issuedRows.push(saved);
-          }
-        } finally {
-          if (sharedMailer) {
-            try {
-              sharedMailer.transporter.close();
-            } catch {
-              // Ignore transport close error
-            }
           }
         }
+
+        const issuedRows = Array.from(issuedMap.values());
 
         await logAudit(
           { id: req.authUser!.id, email: req.authUser!.email },

@@ -617,7 +617,11 @@ export function EmailAutomationPanel({
                       <div className="text-xs text-slate-500">{log.recipientEmail}</div>
                     </td>
                     <td className="py-2.5 px-4 text-xs text-slate-600">
-                      {log.emailType === 'REMINDER' ? 'Reminder' : 'Absentee Notice'}
+                      {log.emailType === 'REMINDER'
+                        ? 'Reminder'
+                        : log.emailType === 'CERTIFICATE'
+                          ? 'Certificate PDF'
+                          : 'Absentee Notice'}
                     </td>
                     <td className="py-2.5 px-4 text-xs text-slate-700 max-w-xs truncate">
                       {log.subject}

@@ -626,12 +626,17 @@ export function EventDetailWorkspace({
                         disabled={closingSessionId === sess.id}
                         onClick={async () => {
                           setClosingSessionId(sess.id);
+                          setError(null);
                           try {
                             await apiRequest(
                               `/api/admin/events/${event.id}/attendance-sessions/${sess.id}/close`,
                               { method: 'PATCH' },
                             );
                             await fetchEventDetail(true);
+                          } catch (err) {
+                            setError(
+                              err instanceof Error ? err.message : 'Unable to close attendance round.',
+                            );
                           } finally {
                             setClosingSessionId(null);
                           }

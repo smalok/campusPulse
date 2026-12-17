@@ -128,7 +128,7 @@ export async function downloadEventExcelReport(
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
-  URL.revokeObjectURL(objectUrl);
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
 
   return filename;
 }

@@ -42,8 +42,23 @@ export function createExpressApp(): express.Express {
 
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '2mb' }));
-  app.use(express.urlencoded({ extended: true }));
+  app.use(express.json({ limit: '6mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '6mb' }));
+
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    const bodyErr = err as { status?: number; type?: string } | null;
+    if (bodyErr?.type === 'entity.too.large' || bodyErr?.status === 413) {
+      res.status(413).json({
+        error: 'Uploaded image or request payload is too large. Please upload an image under 3 MB.',
+      });
+      return;
+    }
+    if (err instanceof SyntaxError && bodyErr?.status === 400) {
+      res.status(400).json({ error: 'Invalid JSON payload submitted.' });
+      return;
+    }
+    next(err);
+  });
 
   // Baseline HTTP security headers
   app.use((req: Request, res: Response, next: NextFunction) => {

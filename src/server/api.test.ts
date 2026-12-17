@@ -1704,8 +1704,10 @@ test('Hackathon workflows: pre-uploaded signup claim, signup policy toggle, cust
   assert.equal(submitFeedback.data.feedback.overallRating, 5);
 
   const detailRes = await apiJson<{
+    event: { certificateNameLayout: { yPct: number; fontSize: number } | null };
     feedbackSummary: { count: number; averageRating: number };
     feedbackEntries: Array<{ comments: string }>;
+    eligibleStudents: Array<{ id: number; email: string }>;
     registrations: Array<{ email: string }>;
     certificates: Array<{ recipientEmail: string }>;
     sessions: Array<{ id: number }>;
@@ -1729,4 +1731,134 @@ test('Hackathon workflows: pre-uploaded signup claim, signup policy toggle, cust
   assert.ok(wb.getWorksheet('Attendance Report'));
   assert.ok(wb.getWorksheet('Registrations & Payments'));
   assert.ok(wb.getWorksheet('Feedback'));
+
+  // 7. Regression checks: >2 MB certificate upload (under 6 MB cap), clean 413 JSON, inline layout + multi-attendee batch
+  const largeJpegPayload = Buffer.concat([
+    Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]),
+    Buffer.alloc(1_900_000, 0xab),
+    Buffer.from([0xff, 0xd9]),
+  ]);
+  const largeTemplateUrl = `data:image/jpeg;base64,${largeJpegPayload.toString('base64')}`;
+  const largeUploadRes = await apiJson<{ saved: boolean; mime: string }>(
+    `/api/admin/events/${hackId}/certificate/template`,
+    {
+      method: 'PUT',
+      token: adminToken,
+      body: { templateDataUrl: largeTemplateUrl },
+    },
+  );
+  assert.equal(largeUploadRes.status, 200);
+  assert.equal(largeUploadRes.data.saved, true);
+  assert.equal(largeUploadRes.data.mime, 'image/jpeg');
+
+  const hugeUploadRes = await fetch(`${baseUrl}/api/admin/events/${hackId}/certificate/template`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify({ templateDataUrl: `data:image/jpeg;base64,${'A'.repeat(6_500_000)}` }),
+  });
+  assert.equal(hugeUploadRes.status, 413);
+  const hugeUploadJson = (await hugeUploadRes.json()) as { error?: string };
+  assert.match(hugeUploadJson.error || '', /too large|3 MB/i);
+
+  const restorePngRes = await apiJson<{ saved: boolean }>(
+    `/api/admin/events/${hackId}/certificate/template`,
+    {
+      method: 'PUT',
+      token: adminToken,
+      body: { templateDataUrl: pngTemplate },
+    },
+  );
+  assert.equal(restorePngRes.status, 200);
+
+  const aaravStudent = detailRes.data.eligibleStudents.find((s) => s.email === 'aarav@college.edu');
+  const rahulStudent = detailRes.data.eligibleStudents.find((s) => s.email === 'rahul@college.edu');
+  assert.ok(aaravStudent && rahulStudent);
+
+  // Atomic inline layout update + single-participant re-issue works cleanly without conflict errors
+  const singleReissueRes = await apiJson<{
+    issuedCount: number;
+    skippedNonAttended: number;
+    emailedCount: number;
+  }>(`/api/admin/events/${hackId}/certificate/issue`, {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      eligibleStudentIds: [aaravStudent.id],
+      sendEmail: false,
+      layout: {
+        xPct: 12,
+        yPct: 52,
+        widthPct: 76,
+        fontSize: 32,
+        colorHex: '#1E293B',
+        align: 'center',
+      },
+    },
+  });
+  assert.equal(singleReissueRes.status, 200);
+  assert.equal(singleReissueRes.data.issuedCount, 1);
+  assert.equal(singleReissueRes.data.emailedCount, 0);
+
+  const afterInlineLayout = await apiJson<{
+    event: { certificateNameLayout: { yPct: number; fontSize: number } | null };
+  }>(`/api/admin/events/${hackId}`, { token: adminToken });
+  assert.equal(afterInlineLayout.status, 200);
+  assert.equal(afterInlineLayout.data.event.certificateNameLayout?.yPct, 52);
+  assert.equal(afterInlineLayout.data.event.certificateNameLayout?.fontSize, 32);
+
+  // Override Rahul to PRESENT and issue certificates to all PRESENT attendees at once with email delivery
+  const overrideRahulRes = await apiJson<{ updated: boolean; newStatus: string }>(
+    `/api/admin/events/${hackId}/students/${rahulStudent.id}/attendance-override`,
+    {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        status: 'PRESENT',
+        reason: 'Verified hackathon attendance offline',
+      },
+    },
+  );
+  assert.equal(overrideRahulRes.status, 200);
+  assert.equal(overrideRahulRes.data.updated, true);
+  assert.equal(overrideRahulRes.data.newStatus, 'PRESENT');
+
+  const batchIssueRes = await apiJson<{
+    issuedCount: number;
+    skippedNonAttended: number;
+    emailedCount: number;
+    certificates: Array<{ recipientEmail: string }>;
+  }>(`/api/admin/events/${hackId}/certificate/issue`, {
+    method: 'POST',
+    token: adminToken,
+    body: { sendEmail: true },
+  });
+  assert.equal(batchIssueRes.status, 200);
+  assert.equal(batchIssueRes.data.issuedCount, 2);
+  assert.equal(batchIssueRes.data.skippedNonAttended, 2);
+  assert.equal(batchIssueRes.data.emailedCount, 2);
+
+  const rahulUnlockedCertRes = await fetch(`${baseUrl}/api/student/events/${hackId}/certificate`, {
+    headers: { Authorization: `Bearer ${rahulToken}` },
+  });
+  assert.equal(rahulUnlockedCertRes.status, 200);
+  const rahulUnlockedPdf = Buffer.from(await rahulUnlockedCertRes.arrayBuffer());
+  assert.equal(rahulUnlockedPdf.subarray(0, 5).toString('utf8'), '%PDF-');
+
+  const rahulPortalAfterIssue = await apiJson<{
+    eligibleEvents: Array<{
+      id: number;
+      certificateIssued: { certificateNumber: string } | null;
+    }>;
+    myEmails: Array<{ emailType: string; eventId: number | null }>;
+  }>('/api/student/events', { token: rahulToken });
+  assert.equal(rahulPortalAfterIssue.status, 200);
+  assert.ok(rahulPortalAfterIssue.data.eligibleEvents.find((e) => e.id === hackId)?.certificateIssued);
+  assert.ok(
+    rahulPortalAfterIssue.data.myEmails.some(
+      (m) => m.emailType === 'CERTIFICATE' && m.eventId === hackId,
+    ),
+  );
 });

@@ -354,6 +354,101 @@ export function StudentPortal({
     );
   };
 
+  const renderFeedbackCard = (ev: StudentEligibleEvent) => {
+    if (!ev.feedbackEnabled || ev.eventLifecycleState !== 'COMPLETED') {
+      return null;
+    }
+    return (
+      <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-3 text-xs">
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-semibold text-slate-900 flex items-center gap-1.5">
+            <Star className="w-3.5 h-3.5 text-amber-500" aria-hidden="true" />
+            <span>Event Feedback</span>
+          </span>
+          {ev.submittedFeedback && (
+            <span className="font-semibold text-emerald-700">
+              Submitted ★ {ev.submittedFeedback.overallRating} / 5
+            </span>
+          )}
+        </div>
+
+        {ev.submittedFeedback ? (
+          <div className="text-slate-700 space-y-1">
+            {ev.submittedFeedback.comments && <p>{ev.submittedFeedback.comments}</p>}
+            <div className="text-[11px] font-mono text-slate-500">
+              Submitted {new Date(ev.submittedFeedback.submittedAt).toLocaleString()}
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-600 mr-1">Overall Rating:</span>
+              {[1, 2, 3, 4, 5].map((num) => {
+                const selected = (feedbackRatings[ev.id] || 5) >= num;
+                return (
+                  <button
+                    key={num}
+                    type="button"
+                    onClick={() => setFeedbackRatings((prev) => ({ ...prev, [ev.id]: num }))}
+                    className={`px-2 py-1 rounded border text-xs font-semibold ${
+                      selected
+                        ? 'bg-amber-50 border-amber-300 text-amber-700'
+                        : 'bg-white border-slate-200 text-slate-500'
+                    }`}
+                  >
+                    ★ {num}
+                  </button>
+                );
+              })}
+            </div>
+            {(ev.feedbackQuestions || []).map((fq) => (
+              <div key={fq.id}>
+                <label className="block text-slate-700 mb-1">
+                  {fq.label}
+                  {fq.required && <span className="text-red-600 ml-0.5">*</span>}
+                </label>
+                <input
+                  type="text"
+                  value={feedbackAnswers[ev.id]?.[fq.id] || ''}
+                  onChange={(e) =>
+                    setFeedbackAnswers((prev) => ({
+                      ...prev,
+                      [ev.id]: {
+                        ...(prev[ev.id] || {}),
+                        [fq.id]: e.target.value,
+                      },
+                    }))
+                  }
+                  className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-md"
+                />
+              </div>
+            ))}
+            <textarea
+              rows={2}
+              placeholder="Share your feedback about this event or hackathon..."
+              value={feedbackComments[ev.id] || ''}
+              onChange={(e) =>
+                setFeedbackComments((prev) => ({
+                  ...prev,
+                  [ev.id]: e.target.value,
+                }))
+              }
+              className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg"
+            />
+            <button
+              type="button"
+              disabled={submittingFeedbackId === ev.id}
+              onClick={() => void handleSubmitFeedback(ev)}
+              className="px-3.5 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-50"
+            >
+              {submittingFeedbackId === ev.id ? 'Submitting...' : 'Submit Feedback'}
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   const requestLocationAndMarkAttendance = (ev: StudentEligibleEvent, sessionId?: number) => {
     setCheckInFeedback(null);
     setActiveEventId(ev.id);
@@ -790,6 +885,8 @@ export function StudentPortal({
 
                           {renderCertificateCard(ev)}
 
+                          {renderFeedbackCard(ev)}
+
                           {isExpanded && checkInFeedback && checkInFeedback.eventId === ev.id && (
                             <div
                               role="alert"
@@ -883,101 +980,7 @@ export function StudentPortal({
 
                           {renderCertificateCard(ev)}
 
-                          {ev.feedbackEnabled && ev.eventLifecycleState === 'COMPLETED' && (
-                            <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-3 text-xs">
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="font-semibold text-slate-900 flex items-center gap-1.5">
-                                  <Star className="w-3.5 h-3.5 text-amber-500" aria-hidden="true" />
-                                  <span>Event Feedback</span>
-                                </span>
-                                {ev.submittedFeedback && (
-                                  <span className="font-semibold text-emerald-700">
-                                    Submitted ★ {ev.submittedFeedback.overallRating} / 5
-                                  </span>
-                                )}
-                              </div>
-
-                              {ev.submittedFeedback ? (
-                                <div className="text-slate-700 space-y-1">
-                                  {ev.submittedFeedback.comments && (
-                                    <p>{ev.submittedFeedback.comments}</p>
-                                  )}
-                                  <div className="text-[11px] font-mono text-slate-500">
-                                    Submitted {new Date(ev.submittedFeedback.submittedAt).toLocaleString()}
-                                  </div>
-                                </div>
-                              ) : (
-                                <div className="space-y-2.5">
-                                  <div className="flex items-center gap-1.5">
-                                    <span className="text-slate-600 mr-1">Overall Rating:</span>
-                                    {[1, 2, 3, 4, 5].map((num) => {
-                                      const selected = (feedbackRatings[ev.id] || 5) >= num;
-                                      return (
-                                        <button
-                                          key={num}
-                                          type="button"
-                                          onClick={() =>
-                                            setFeedbackRatings((prev) => ({ ...prev, [ev.id]: num }))
-                                          }
-                                          className={`px-2 py-1 rounded border text-xs font-semibold ${
-                                            selected
-                                              ? 'bg-amber-50 border-amber-300 text-amber-700'
-                                              : 'bg-white border-slate-200 text-slate-500'
-                                          }`}
-                                        >
-                                          ★ {num}
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                  {(ev.feedbackQuestions || []).map((fq) => (
-                                    <div key={fq.id}>
-                                      <label className="block text-slate-700 mb-1">
-                                        {fq.label}
-                                        {fq.required && <span className="text-red-600 ml-0.5">*</span>}
-                                      </label>
-                                      <input
-                                        type="text"
-                                        value={feedbackAnswers[ev.id]?.[fq.id] || ''}
-                                        onChange={(e) =>
-                                          setFeedbackAnswers((prev) => ({
-                                            ...prev,
-                                            [ev.id]: {
-                                              ...(prev[ev.id] || {}),
-                                              [fq.id]: e.target.value,
-                                            },
-                                          }))
-                                        }
-                                        className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-md"
-                                      />
-                                    </div>
-                                  ))}
-                                  <textarea
-                                    rows={2}
-                                    placeholder="Share your feedback about this event or hackathon..."
-                                    value={feedbackComments[ev.id] || ''}
-                                    onChange={(e) =>
-                                      setFeedbackComments((prev) => ({
-                                        ...prev,
-                                        [ev.id]: e.target.value,
-                                      }))
-                                    }
-                                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg"
-                                  />
-                                  <button
-                                    type="button"
-                                    disabled={submittingFeedbackId === ev.id}
-                                    onClick={() => void handleSubmitFeedback(ev)}
-                                    className="px-3.5 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-50"
-                                  >
-                                    {submittingFeedbackId === ev.id
-                                      ? 'Submitting...'
-                                      : 'Submit Feedback'}
-                                  </button>
-                                </div>
-                              )}
-                            </div>
-                          )}
+                          {renderFeedbackCard(ev)}
 
                           {isAbsent && (
                             <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-3">

@@ -68,7 +68,10 @@ export async function resolveMailer(options: { pool?: boolean } = {}): Promise<R
           host: row.smtpHost,
           port,
           secure: port === 465,
-          ...(options.pool ? { pool: true, maxConnections: 3, maxMessages: 100 } : {}),
+          connectionTimeout: 8000,
+          greetingTimeout: 8000,
+          socketTimeout: 10000,
+          ...(options.pool && !process.env['VERCEL'] ? { pool: true, maxConnections: 3, maxMessages: 100 } : {}),
           auth: { user: row.smtpUser, pass },
         }),
       };
@@ -95,7 +98,10 @@ export async function resolveMailer(options: { pool?: boolean } = {}): Promise<R
       host,
       port,
       secure: port === 465,
-      ...(options.pool ? { pool: true, maxConnections: 3, maxMessages: 100 } : {}),
+      connectionTimeout: 8000,
+      greetingTimeout: 8000,
+      socketTimeout: 10000,
+      ...(options.pool && !process.env['VERCEL'] ? { pool: true, maxConnections: 3, maxMessages: 100 } : {}),
       auth: { user, pass },
     }),
   };
